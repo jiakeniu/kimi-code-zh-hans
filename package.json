@@ -1,0 +1,115 @@
+{
+  "name": "kimi-code-zh-hans",
+  "displayName": "Kimi Code 汉化与字号",
+  "description": "为 Kimi Code 提供简体中文界面汉化与正文字号、代码字号设置，支持一键还原官方界面",
+  "version": "0.4.0",
+  "publisher": "JiakeNiu",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jiakeniu/kimi-code-zh-hans.git"
+  },
+  "homepage": "https://github.com/jiakeniu/kimi-code-zh-hans",
+  "bugs": {
+    "url": "https://github.com/jiakeniu/kimi-code-zh-hans/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "kimi",
+    "kimi-code",
+    "font-size",
+    "chinese",
+    "zh-hans",
+    "汉化"
+  ],
+  "main": "./extension.js",
+  "icon": "icon.png",
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "kimiTypography.toggleChineseUI",
+        "title": "切换汉化",
+        "category": "Kimi Code 汉化与字号"
+      },
+      {
+        "command": "kimiTypography.setBodyFontSize",
+        "title": "设置正文字号",
+        "category": "Kimi Code 汉化与字号"
+      },
+      {
+        "command": "kimiTypography.setCodeFontSize",
+        "title": "设置代码字号",
+        "category": "Kimi Code 汉化与字号"
+      },
+      {
+        "command": "kimiTypography.reloadKimiUi",
+        "title": "重载窗口",
+        "category": "Kimi Code 汉化与字号"
+      },
+      {
+        "command": "kimiTypography.restoreDefaults",
+        "title": "还原",
+        "category": "Kimi Code 汉化与字号"
+      }
+    ],
+    "configuration": {
+      "title": "Kimi Code 汉化与字号",
+      "properties": {
+        "kimi-code-zh-hans.bodyFontSize": {
+          "type": "number",
+          "default": 17.5,
+          "minimum": 8,
+          "maximum": 38,
+          "description": "Kimi Code 正文实际显示字号（px）。按 text-xs 系数 0.795 反算 html 根字号。"
+        },
+        "kimi-code-zh-hans.codeFontSize": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 48,
+          "description": "代码字号（px）。0 表示按正文字号 × 0.9 自动计算。"
+        },
+        "kimi-code-zh-hans.chineseUI": {
+          "type": "boolean",
+          "default": true,
+          "description": "开启 Kimi Code 界面汉化。执行“还原”会同时关闭此项。"
+        },
+        "kimi-code-zh-hans.streamingFix": {
+          "type": "boolean",
+          "default": true,
+          "description": "开启流式修复：流式输出时暂缓渲染未闭合的公式与加粗符号，减少乱闪与错版。执行“还原”会同时关闭此项。"
+        },
+        "kimi-code-zh-hans.autoApplyOnStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "启动时自动应用已保存的字号、汉化与流式修复设置（手动还原后不自动重打）。"
+        },
+        "kimi-code-zh-hans.autoApplyOnKimiUpdate": {
+          "type": "boolean",
+          "default": true,
+          "description": "Kimi Code 更新后自动重新应用字号、汉化与流式修复（手动还原后不自动重打）。"
+        },
+        "kimi-code-zh-hans.showNotifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "显示应用与还原后的提示。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "selftest": "node scripts/selftest.js",
+    "package": "npx @vscode/vsce package --no-dependencies"
+  }
+}

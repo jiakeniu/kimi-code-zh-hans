@@ -1,0 +1,5 @@
+.vscode/**
+.gitignore
+scripts/**
+icon-128.png
+**/*.map
