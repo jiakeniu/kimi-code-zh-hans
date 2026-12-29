@@ -11,7 +11,7 @@ const i18n = require('./lib/i18n');
 const scanCache = require('./lib/scanCache');
 const streamFix = require('./lib/streamFix');
 
-const NS = 'kimi-code-zh-hans';
+const NS = 'kimiCodeZh';
 const KEY_RESTORED = 'kimiTypography.restored';
 const KEY_LAST_KIMI_VERSION = 'kimiTypography.lastKimiVersion';
 const KEY_SEEN = 'kimiTypography.seen';

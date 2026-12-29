@@ -10,7 +10,7 @@
 
 ## 功能一览
 
-1. **简体中文汉化**：基于内置词库（237 条，含 9 个内置技能说明和常用斜杠命令描述），实时翻译界面文本、`placeholder` / `title` / `aria-label`、宿主原生弹窗以及扩展自身的命令与设置标题。支持 `5m ago` → `5 分钟前` 等动态规则，自动跳过代码块、快捷键、输入区和 SVG / MathML，不改动任何内部通信字段。
+1. **简体中文汉化**：基于内置词库（234 条，含 9 个内置技能说明和常用斜杠命令描述），实时翻译界面文本、`placeholder` / `title` / `aria-label`、宿主原生弹窗以及扩展自身的命令与设置标题。支持 `5m ago` → `5 分钟前` 等动态规则，自动跳过代码块、快捷键、输入区和 SVG / MathML，不改动任何内部通信字段；思考强度档位值（`Low`、`Medium`、`High` 等）保留英文不翻译。
 2. **字号调整**：输入的是**正文实际显示字号**（px），内部按 Kimi 正文的 `text-xs = 0.795rem` 自动反算 `html` 根字号；代码字号默认按正文字号 × 0.9 自动跟随，也可单独指定。汉化与字号完全独立，调一个绝不影响另一个。
 3. **流式修复（附带功能）**：解决流式输出时未闭合的 LaTeX 公式（`$...`）和粗体（`**...`）短暂以原始源码显示的问题。采用社区 PR [#5927](https://github.com/MoonshotAI/kimi-code/pull/5927) 的 `streamSafeMarkdown` 方案：只缓冲当前未闭合的 `$`、反引号、`*`、`_` 定界符尾巴，已闭合部分照常显示，不整段隐藏回复。
 
@@ -107,13 +107,15 @@
 
 | 设置项 | 类型与默认值 | 说明 |
 | --- | --- | --- |
-| `kimi-code-zh-hans.chineseUI` | `boolean`，`true` | 开启简体中文界面汉化。「还原」会自动改为 `false` |
-| `kimi-code-zh-hans.bodyFontSize` | `number`，`17.5` | 正文实际显示字号（px），范围 `8–38`；17.5px 对应 `html` 根字号 `22px` |
-| `kimi-code-zh-hans.codeFontSize` | `number`，`0` | 代码字号（px）。`0` 表示按正文字号 × 0.9 自动计算，大于 0 用固定值（上限 `48`） |
-| `kimi-code-zh-hans.streamingFix` | `boolean`，`true` | 开启流式修复（与菜单中的「流式修复」双向同步）。「还原」会自动改为 `false` |
-| `kimi-code-zh-hans.autoApplyOnStartup` | `boolean`，`true` | 启动时自动应用已保存的字号、汉化与流式修复设置（你手动点过「还原」则不再自动重打） |
-| `kimi-code-zh-hans.autoApplyOnKimiUpdate` | `boolean`，`true` | Kimi Code 更新覆盖补丁后自动重新应用设置（同样尊重手动「还原」状态） |
-| `kimi-code-zh-hans.showNotifications` | `boolean`，`true` | 显示应用与还原后的重载提示通知 |
+| `kimiCodeZh.chineseUI` | `boolean`，`true` | 开启简体中文界面汉化。「还原」会自动改为 `false` |
+| `kimiCodeZh.bodyFontSize` | `number`，`17.5` | 正文实际显示字号（px），范围 `8–38`；17.5px 对应 `html` 根字号 `22px` |
+| `kimiCodeZh.codeFontSize` | `number`，`0` | 代码字号（px）。`0` 表示按正文字号 × 0.9 自动计算，大于 0 用固定值（上限 `48`） |
+| `kimiCodeZh.streamingFix` | `boolean`，`true` | 开启流式修复（与菜单中的「流式修复」双向同步）。「还原」会自动改为 `false` |
+| `kimiCodeZh.autoApplyOnStartup` | `boolean`，`true` | 启动时自动应用已保存的字号、汉化与流式修复设置（你手动点过「还原」则不再自动重打） |
+| `kimiCodeZh.autoApplyOnKimiUpdate` | `boolean`，`true` | Kimi Code 更新覆盖补丁后自动重新应用设置（同样尊重手动「还原」状态） |
+| `kimiCodeZh.showNotifications` | `boolean`，`true` | 显示应用与还原后的重载提示通知 |
+
+> **从 0.4.0 升级的用户请注意**：设置键前缀已由 `kimi-code-zh-hans` 改为 `kimiCodeZh`。VS Code 不会自动迁移改名键的旧值——如果你的 `settings.json` 里有 `"kimi-code-zh-hans.…"` 开头的键（包括之前通过菜单或设置页写入的键），请把键名前缀改成 `kimiCodeZh.` 并删掉旧键，或在「设置」页重新点一下对应选项让它以新键名写入。
 
 在设置页直接修改 `chineseUI`、`bodyFontSize` / `codeFontSize`、`streamingFix` 会各自走独立通道立即写入文件（300ms 去抖合并，串行执行防重入），随后按通知设置提示重载。手动点「还原」会自动取消尚未执行的设置页重打，并记住「已还原」状态防止后台又自动打回补丁；此后想重新开启，点击菜单「汉化」或修改字号即可恢复自动应用。
 
@@ -142,7 +144,7 @@
 ## 常见问题
 
 - **Kimi Code 升级后界面变回英文了？**
-  官方升级会覆盖被补丁修改的文件。只要 `kimi-code-zh-hans.autoApplyOnKimiUpdate` 保持 `true`（且你上次没有手动点「还原」），本扩展检测到版本变化会自动重打补丁并弹窗提示你重载窗口。
+  官方升级会覆盖被补丁修改的文件。只要 `kimiCodeZh.autoApplyOnKimiUpdate` 保持 `true`（且你上次没有手动点「还原」），本扩展检测到版本变化会自动重打补丁并弹窗提示你重载窗口。
 - **点了流式修复提示「当前 Kimi Code 版本未适配」或「当前版本已内置该功能」？**
   流式修复只对官方 Markdown 组件入口做精准注入。如果检测到官方已经内置了流式修复参数，说明不需要我们的补丁了（黄色提示「流式修复无需开启：当前版本已内置该功能」）；如果官方改了组件函数签名导致找不到唯一锚点，会提示「流式修复暂不可用：当前 Kimi Code 版本未适配」。这两种情况都只会关闭流式这一层，不影响汉化和字号。欢迎到 GitHub Issues 反馈版本号。
 - **流式修复和字号、汉化会互相覆盖吗？**

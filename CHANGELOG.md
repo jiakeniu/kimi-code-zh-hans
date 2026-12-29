@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- 设置项前缀由 `kimi-code-zh-hans` 改为驼峰式 `kimiCodeZh`（共 7 项设置键，例如 `kimiCodeZh.chineseUI`、`kimiCodeZh.bodyFontSize`）；扩展 ID 仍为 `JiakeNiu.kimi-code-zh-hans` 不变。注意：VS Code 不会自动迁移改名设置键中的旧值，从 0.4.0 升级的用户若 `settings.json` 里有 `kimi-code-zh-hans.*` 旧键，请改为 `kimiCodeZh.` 前缀并删掉旧键（或在设置页重新设置一次）。
+- 思考强度档位值（`Low`、`Medium`、`High`）不再翻译为中文，保留英文显示（「思考强度：」标签仍为中文）。
+
 ## 0.4.0
 
 首次公开发布。本扩展在 0.11.4 版本 Kimi Code 上完成实测适配。
