@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2
+
+- 扩充商店搜索关键词：新增 `kimi code`、`kimi汉化`、`kimi code汉化`（覆盖无空格中文搜索）、`简体中文`、`字号`、`字体`、`字体大小`。
+- 商店详情页 README 同步带表情章节标识与 0.4.0 升级迁移说明；代码功能与 0.4.1 一致。
+
 ## 0.4.1
 
 - 设置项前缀由 `kimi-code-zh-hans` 改为驼峰式 `kimiCodeZh`（共 7 项设置键，例如 `kimiCodeZh.chineseUI`、`kimiCodeZh.bodyFontSize`）；扩展 ID 仍为 `JiakeNiu.kimi-code-zh-hans` 不变。注意：VS Code 不会自动迁移改名设置键中的旧值，从 0.4.0 升级的用户若 `settings.json` 里有 `kimi-code-zh-hans.*` 旧键，请改为 `kimiCodeZh.` 前缀并删掉旧键（或在设置页重新设置一次）。
