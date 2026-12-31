@@ -17,13 +17,16 @@ const scale = require('../lib/scale');
 const i18n = require('../lib/i18n');
 const scanCache = require('../lib/scanCache');
 const streamFix = require('../lib/streamFix');
+const backupStore = require('../lib/backupStore');
 
 function findDefaultWebview() {
   const base = path.join(os.homedir(), '.vscode', 'extensions');
   try {
+    const obFile = path.join(base, '.obsolete');
+    const obsolete = fs.existsSync(obFile) ? JSON.parse(fs.readFileSync(obFile, 'utf8')) : {};
     const dirs = fs
       .readdirSync(base)
-      .filter((name) => name.startsWith('moonshot-ai.kimi-code-'))
+      .filter((name) => name.startsWith('moonshot-ai.kimi-code-') && !obsolete[name])
       .map((name) => path.join(base, name))
       .filter((dir) => fs.existsSync(path.join(dir, 'dist', 'webview.js')))
       .sort()
@@ -319,6 +322,89 @@ function runStreamLayerTest(cleanBase) {
 
 const streamLayer = runStreamLayerTest(official);
 
+function runBackupStoreTests(wvOfficial, extOfficial, pkgOfficial) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-backup-store-'));
+  try {
+    const deps = {
+      isFontPatched: (t) => patcher.inspect(t).patched,
+      isI18nPatched: (t) => i18n.isPatched(t),
+      hasStreamFix: (t) => streamFix.hasStreamingFix(t),
+      restoreHost: (t) => i18n.restoreHost(t),
+      isPackageLocalized: (t) => i18n.isPackageLocalized(t),
+    };
+    const toOfficialFallback = (kind, raw) =>
+      kind === 'webview' ? i18n.normalizeWebview(patcher.normalize(raw)) :
+      kind === 'extension' ? i18n.restoreHost(raw) : i18n.restorePackageJson(raw);
+    const validate = (kind, t) => {
+      if (kind === 'webview') i18n.assertValidScript(t, 'webview.js');
+      else if (kind === 'extension') i18n.assertValidModule(t, 'extension.js');
+      else JSON.parse(t);
+    };
+    const common = { backupsDir: tmp, toOfficialFallback, validate, deps };
+
+    // 1. 官方原生中文（如 0.11.5 的「输入」「会话」）不误判，原样捕获并写指纹
+    const captured = backupStore.getLockedCleanBackup({ ...common, kind: 'extension', version: 'v1', currentRaw: extOfficial });
+    const extHashFile = backupStore.backupFilePaths(tmp, 'extension', 'v1').hashFile;
+    const nativeChineseOk = captured === extOfficial && fs.existsSync(extHashFile);
+
+    // 2. 已锁定备份后即使词库扩充（新 restoreHost 会改写文本）也只验指纹，不重审旧备份
+    const futureDeps = { ...deps, restoreHost: (t) => t + '/*future-dict*/' };
+    const again = backupStore.getLockedCleanBackup({ ...common, deps: futureDeps, kind: 'extension', version: 'v1', currentRaw: extOfficial });
+    const dictExpandOk = again === captured;
+
+    // 3. 篡改备份 1 个字节必被指纹拦截
+    const bakFile = backupStore.backupFilePaths(tmp, 'extension', 'v1').file;
+    const origBuf = fs.readFileSync(bakFile);
+    fs.appendFileSync(bakFile, '\n// tampered\n');
+    let tamperBlocked = false;
+    try {
+      backupStore.getLockedCleanBackup({ ...common, kind: 'extension', version: 'v1', currentRaw: extOfficial });
+    } catch (e) { tamperBlocked = e.message.includes('锁定指纹'); }
+    fs.writeFileSync(bakFile, origBuf);
+
+    // 4. 旧版无指纹备份平滑迁移补写指纹
+    const legacyPaths = backupStore.backupFilePaths(tmp, 'package', 'legacy');
+    fs.writeFileSync(legacyPaths.file, pkgOfficial);
+    const migrated = backupStore.getLockedCleanBackup({ ...common, kind: 'package', version: 'legacy', currentRaw: pkgOfficial });
+    const legacyOk = migrated === pkgOfficial && fs.existsSync(legacyPaths.hashFile);
+
+    // 5. 卸载清单判定：含自己=false，不含=true，文件缺失=false
+    const mf1 = path.join(tmp, 'm1.json'), mf2 = path.join(tmp, 'm2.json');
+    fs.writeFileSync(mf1, JSON.stringify([{ identifier: { id: 'JiakeNiu.kimi-code-zh-hans' } }]));
+    fs.writeFileSync(mf2, JSON.stringify([{ identifier: { id: 'moonshot-ai.kimi-code' } }]));
+    const manifestLogicOk =
+      backupStore.isSelfRemovedFromManifest(mf1, 'jiakeniu.kimi-code-zh-hans') === false &&
+      backupStore.isSelfRemovedFromManifest(mf2, 'jiakeniu.kimi-code-zh-hans') === true &&
+      backupStore.isSelfRemovedFromManifest(path.join(tmp, 'missing.json'), 'jiakeniu.kimi-code-zh-hans') === false;
+
+    // 6. 卸载还原只从锁定备份同步写回：三层被改过 -> 覆盖后逐字节等于官方
+    const liveDir = path.join(tmp, 'live');
+    fs.mkdirSync(liveDir);
+    const liveWv = path.join(liveDir, 'webview.js'), liveExt = path.join(liveDir, 'extension.js'), livePkg = path.join(liveDir, 'package.json');
+    fs.writeFileSync(liveWv, i18n.applyWebview(patcher.apply(wvOfficial, { rootSize: 22, codeSize: 15.8 })));
+    fs.writeFileSync(liveExt, i18n.applyHost(extOfficial));
+    fs.writeFileSync(livePkg, i18n.applyPackageJson(pkgOfficial));
+    backupStore.getLockedCleanBackup({ ...common, kind: 'webview', version: 'v9', currentRaw: wvOfficial });
+    backupStore.getLockedCleanBackup({ ...common, kind: 'extension', version: 'v9', currentRaw: extOfficial });
+    backupStore.getLockedCleanBackup({ ...common, kind: 'package', version: 'v9', currentRaw: pkgOfficial });
+    const rr = backupStore.restoreOfficialFromBackupsSync({
+      backupsDir: tmp, version: 'v9',
+      targets: [{ kind: 'webview', file: liveWv }, { kind: 'extension', file: liveExt }, { kind: 'package', file: livePkg }],
+      deps,
+    });
+    const uninstallRestoreOk = rr.restored.length === 3 &&
+      fs.readFileSync(liveWv, 'utf8') === wvOfficial &&
+      fs.readFileSync(liveExt, 'utf8') === hostOfficial &&
+      fs.readFileSync(livePkg, 'utf8') === pkgOfficial;
+
+    return { nativeChineseOk, dictExpandOk, tamperBlocked, legacyOk, manifestLogicOk, uninstallRestoreOk };
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+const backupTests = runBackupStoreTests(official, hostOfficial, pkgOfficial);
+
 const checks = [
   ['原文件可读取', raw.length > 1000000],
   ['反算：正文 17.5px → 根字号 22px', rootPx === 22],
@@ -347,8 +433,12 @@ const checks = [
       i18n.isPackageLocalized(pkgApplied, dict)],
   ['package.json 汉化可逆恢复为英文原文', pkgOfficial !== null && i18n.restorePackageJson(pkgApplied, dict) === pkgOfficial],
   ['新补词条已生效', dict['AGENTS.md helps me understand your codebase'] && dict["If the browser didn't open, visit this URL:"]],
-  ['备份安全闸：干净官方三文件不误判', !i18n.containsOurTranslations(official) && !i18n.containsOurTranslations(hostOfficial) && !i18n.containsOurTranslations(pkgOfficial)],
-  ['备份安全闸：注释里混入译文也能检出', i18n.containsOurTranslations('// ' + Object.values(dict)[10] + '\nconst x = 1;')],
+  ['备份指纹：官方原生中文文件首次捕获不误判', backupTests.nativeChineseOk],
+  ['备份指纹：词库扩充后不重审已锁定旧备份', backupTests.dictExpandOk],
+  ['备份指纹：篡改 1 个字节必被指纹拦截', backupTests.tamperBlocked],
+  ['备份指纹：无指纹旧备份平滑补写指纹', backupTests.legacyOk],
+  ['卸载判定：清单含自己/已除名/缺文件三分支准确', backupTests.manifestLogicOk],
+  ['卸载还原：从锁定备份同步恢复三层且逐字节一致', backupTests.uninstallRestoreOk],
   ['长句反向映射无冲突', reverseCollisions.length === 0],
   ['扫描缓存同步：更新所有用户语言缓存的 Kimi manifest，不动内置缓存', scanCacheTest.ok],
   ['流式缓冲函数：PR #5927 全部 12 组行为用例一致', upstreamPass],

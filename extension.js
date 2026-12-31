@@ -10,6 +10,7 @@ const scale = require('./lib/scale');
 const i18n = require('./lib/i18n');
 const scanCache = require('./lib/scanCache');
 const streamFix = require('./lib/streamFix');
+const backupStore = require('./lib/backupStore');
 
 const NS = 'kimiCodeZh';
 const KEY_RESTORED = 'kimiTypography.restored';
@@ -36,6 +37,7 @@ const TEXT = {
 };
 
 let contextRef = null;
+let uninstallRestoreCtx = null;
 let locator = null;
 let statusBar = null;
 let updateTimer = null;
@@ -159,19 +161,19 @@ function backupDir() {
   return dir;
 }
 
-function backupPathFor(kind, version) {
-  const v = version || 'unknown';
-  if (kind === 'webview') return path.join(backupDir(), `webview-${v}.js`);
-  if (kind === 'package') return path.join(backupDir(), `package-${v}.json`);
-  return path.join(backupDir(), `extension-${v}.js`);
-}
+// 首次捕获/迁移旧备份时的补丁特征依赖：只看补丁标记与逆向恒等，不查中文字符串
+const cleanDeps = {
+  isFontPatched: (t) => patcher.inspect(t).patched,
+  isI18nPatched: (t) => i18n.isPatched(t),
+  hasStreamFix: (t) => streamFix.hasStreamingFix(t),
+  restoreHost: (t) => i18n.restoreHost(t),
+  isPackageLocalized: (t) => i18n.isPackageLocalized(t),
+};
 
-function isCleanOfficial(kind, text) {
-  if (i18n.containsOurTranslations(text)) return false;
-  if (kind === 'webview') return !patcher.inspect(text).patched && !i18n.isPatched(text);
-  if (kind === 'extension') return i18n.restoreHost(text) === text;
-  if (kind === 'package') return !i18n.isPackageLocalized(text);
-  return false;
+function validateClean(kind, text) {
+  if (kind === 'webview') i18n.assertValidScript(text, 'webview.js');
+  else if (kind === 'extension') i18n.assertValidModule(text, 'extension.js');
+  else JSON.parse(text);
 }
 
 function toOfficialFallback(kind, raw) {
@@ -182,20 +184,15 @@ function toOfficialFallback(kind, raw) {
 }
 
 function getCleanOfficial(kind, version, currentRaw) {
-  const file = backupPathFor(kind, version);
-  if (fs.existsSync(file)) {
-    const saved = readText(file);
-    if (!isCleanOfficial(kind, saved)) {
-      throw new Error(`官方备份（${path.basename(file)}）已含补丁或中文内容，已拒绝写回，请替换该备份文件。`);
-    }
-    return saved;
-  }
-  const clean = toOfficialFallback(kind, currentRaw);
-  if (!isCleanOfficial(kind, clean)) {
-    throw new Error(`无法为 ${kind} 生成干净的官方备份，已取消写入。`);
-  }
-  writeText(file, clean);
-  return clean;
+  return backupStore.getLockedCleanBackup({
+    backupsDir: backupDir(),
+    kind,
+    version,
+    currentRaw,
+    toOfficialFallback,
+    validate: validateClean,
+    deps: cleanDeps,
+  });
 }
 
 // ───────────────────────────── 独立补丁通道 ─────────────────────────────
@@ -769,6 +766,18 @@ function activate(context) {
   contextRef = context;
   locator = new Locator();
 
+  const homeExtDir = path.join(process.env.USERPROFILE || process.env.HOME || '', '.vscode', 'extensions');
+  const kimiPath = locator.getExtensionPath();
+  const extDir = kimiPath ? path.dirname(kimiPath) : homeExtDir;
+  const gsDir = context.globalStorageUri.fsPath;
+  uninstallRestoreCtx = {
+    backupsDir: backupDir(),
+    extensionsDir: extDir,
+    manifestPath: path.join(extDir, 'extensions.json'),
+    fallbackManifestPath: path.join(homeExtDir, 'extensions.json'),
+    userDataDir: path.resolve(gsDir, '..', '..', '..'),
+  };
+
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
   statusBar.command = 'kimiTypography.showMenu';
   statusBar.show();
@@ -835,9 +844,64 @@ function activate(context) {
   setTimeout(onStartup, 1500);
 }
 
+// 面板卸载流程：VS Code 先从清单移除本扩展再关停扩展宿主调用 deactivate；
+// 正常重载窗口/关闭软件时本扩展仍在清单里，因此不会误触发还原。全程同步写盘，不依赖 vscode API。
+function restoreOnUninstallSync() {
+  if (!uninstallRestoreCtx) return;
+  const ctx = uninstallRestoreCtx;
+  const manifest = fs.existsSync(ctx.manifestPath) ? ctx.manifestPath : ctx.fallbackManifestPath;
+  if (!backupStore.isSelfRemovedFromManifest(manifest, 'jiakeniu.kimi-code-zh-hans')) return;
+
+  const writeLog = (obj) => {
+    try {
+      fs.appendFileSync(
+        path.join(ctx.backupsDir, 'uninstall-restore.log'),
+        JSON.stringify({ time: new Date().toISOString(), ...obj }) + '\n'
+      );
+    } catch { /* 写日志失败不影响主流程 */ }
+  };
+
+  try {
+    const extDir = path.dirname(manifest);
+    const list = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    const item = Array.isArray(list) && list.find(
+      (it) => it && it.identifier && String(it.identifier.id).toLowerCase() === 'moonshot-ai.kimi-code'
+    );
+    let kimiDir = item && item.location && item.location.path ? item.location.path : null;
+    if (kimiDir) kimiDir = kimiDir.replace(/^\/([A-Za-z]:)/, '$1');
+    if (!kimiDir || !fs.existsSync(kimiDir)) {
+      const obFile = path.join(extDir, '.obsolete');
+      const obsolete = fs.existsSync(obFile) ? JSON.parse(fs.readFileSync(obFile, 'utf8')) : {};
+      const dirs = fs.readdirSync(extDir)
+        .filter((d) => d.startsWith('moonshot-ai.kimi-code-') && !obsolete[d] && fs.existsSync(path.join(extDir, d, 'package.json')))
+        .sort();
+      kimiDir = dirs.length ? path.join(extDir, dirs[dirs.length - 1]) : null;
+    }
+    if (!kimiDir) { writeLog({ ok: false, reason: '未找到官方 Kimi 目录' }); return; }
+
+    const pkgFile = path.join(kimiDir, 'package.json');
+    const version = JSON.parse(fs.readFileSync(pkgFile, 'utf8')).version;
+    const res = backupStore.restoreOfficialFromBackupsSync({
+      backupsDir: ctx.backupsDir,
+      version,
+      targets: [
+        { kind: 'webview', file: path.join(kimiDir, 'dist', 'webview.js') },
+        { kind: 'extension', file: path.join(kimiDir, 'dist', 'extension.js') },
+        { kind: 'package', file: pkgFile },
+      ],
+      deps: cleanDeps,
+      onPackageRestored: (pkg) => scanCache.syncManifestCache(pkg, ctx.userDataDir),
+    });
+    writeLog({ ok: true, ...res });
+  } catch (e) {
+    writeLog({ ok: false, reason: e.message });
+  }
+}
+
 function deactivate() {
   if (updateTimer) clearTimeout(updateTimer);
   clearPendingConfig();
+  try { restoreOnUninstallSync(); } catch { /* 退出阶段绝不抛出 */ }
   if (statusBar) statusBar.dispose();
 }
 

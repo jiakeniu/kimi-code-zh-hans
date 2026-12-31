@@ -2,7 +2,7 @@
   "name": "kimi-code-zh-hans",
   "displayName": "Kimi Code 汉化与字号",
   "description": "为 Kimi Code 提供简体中文界面汉化与正文字号、代码字号设置，支持一键还原官方界面",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "publisher": "JiakeNiu",
   "license": "MIT",
   "repository": {
@@ -32,7 +32,11 @@
     "简体中文",
     "字号",
     "字体",
-    "字体大小"
+    "字体大小",
+    "kimi中文",
+    "kimi code中文",
+    "kimi 中文",
+    "kimi code 中文"
   ],
   "main": "./extension.js",
   "icon": "icon.png",
