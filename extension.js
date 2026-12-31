@@ -99,9 +99,22 @@ function readText(file) {
 }
 
 function syncScanCache(pkgFile) {
-  const g = contextRef && contextRef.globalStorageUri;
-  if (!g) return;
-  scanCache.syncManifestCache(pkgFile, path.resolve(g.fsPath, '..', '..', '..'));
+  try {
+    const g = contextRef && contextRef.globalStorageUri;
+    if (!g) return scanCache.syncManifestCache(pkgFile, null);
+    return scanCache.syncManifestCache(pkgFile, path.resolve(g.fsPath, '..', '..', '..'));
+  } catch (e) {
+    return { matchedFiles: 0, updatedFiles: 0, unchangedFiles: 0, skipped: [], errors: [{ stage: 'unexpected', message: String((e && e.message) || e) }] };
+  }
+}
+
+// 缓存同步是尽力而为的辅助层：只在发生异常时写诊断日志，绝不弹错误通知或阻断主流程
+function diagnoseScanCacheReport(report) {
+  try {
+    if (report && Array.isArray(report.errors) && report.errors.length > 0) {
+      console.warn('[Kimi Code 汉化] 扫描缓存同步降级（不影响主流程）：', JSON.stringify(report.errors.slice(0, 5)));
+    }
+  } catch { /* 日志失败忽略 */ }
 }
 
 function sha256Hex(text) {
@@ -422,7 +435,9 @@ async function runRestoreTransaction(targets, version, baselines, allowUnknown) 
     extraAllowedHashes: migrationLegacyExtraHashes(p.stateFile, allowedBaselineAndOutputHashes(baselines).extraAllowedHashes),
     allowUnknownHashes: Boolean(allowUnknown),
     onAfterWrite: (written) => {
-      if (written.some((w) => w.kind === 'package') && targets.pkgFile) syncScanCache(targets.pkgFile);
+      if (written.some((w) => w.kind === 'package') && targets.pkgFile) {
+        diagnoseScanCacheReport(syncScanCache(targets.pkgFile));
+      }
     },
   });
 }
@@ -438,7 +453,9 @@ async function runApplyTransaction(targets, baselines, built, allowUnknown) {
     extraAllowedHashes: migrationLegacyExtraHashes(p.stateFile, extraAllowedHashes),
     allowUnknownHashes: Boolean(allowUnknown),
     onAfterWrite: (written) => {
-      if (written.some((w) => w.kind === 'package') && targets.pkgFile) syncScanCache(targets.pkgFile);
+      if (written.some((w) => w.kind === 'package') && targets.pkgFile) {
+        diagnoseScanCacheReport(syncScanCache(targets.pkgFile));
+      }
     },
   });
 }
@@ -633,6 +650,20 @@ async function reloadWindow() {
       TEXT.btnCancel
     );
     if (choice !== TEXT.btnReloadNow) return;
+  }
+  await prepareAndTriggerReload();
+}
+
+// 所有真实整窗重载的唯一收尾顺序：补同步扫描缓存 → 清除待重载 → 更新状态栏 → 触发重载
+async function prepareAndTriggerReload() {
+  try {
+    // 与 apply/restore 事务同锁串行，锁内现场读取最新 package.json，避免旧 manifest 后写覆盖新缓存
+    await scanCache.withCacheLock(txnPaths().lockFile, () => {
+      const t = getTargets();
+      if (t.pkgFile && fs.existsSync(t.pkgFile)) diagnoseScanCacheReport(syncScanCache(t.pkgFile));
+    });
+  } catch (e) {
+    console.warn('[Kimi Code 汉化] 重载前扫描缓存补同步未执行（继续重载）：', (e && e.message) || e);
   }
   try { await contextRef.globalState.update(KEY_PENDING_RELOAD, false); } catch { /* 卸载中忽略 */ }
   updateStatusBar();
@@ -898,9 +929,7 @@ async function onStartup() {
     // 首次安装：汉化、字号、流式修复按当前配置应用，并自动整窗重载一次（仅此路径自动重载）
     const res = await runGuardedApply();
     if (res.ok && res.changed) {
-      await contextRef.globalState.update(KEY_PENDING_RELOAD, false);
-      updateStatusBar();
-      triggerWindowReload();
+      await prepareAndTriggerReload();
       return;
     }
     updateStatusBar();
@@ -1043,6 +1072,11 @@ function restoreOnUninstallSync() {
 
     const pkgFile = path.join(kimiDir, 'package.json');
     const version = JSON.parse(fs.readFileSync(pkgFile, 'utf8')).version;
+    let cacheReport = null;
+    const syncRestoredPackage = (pkg) => {
+      cacheReport = scanCache.syncManifestCache(pkg, ctx.userDataDir);
+      diagnoseScanCacheReport(cacheReport);
+    };
     const res = baselineStore.restoreOfficialFromBackupsSync({
       backupsDir: ctx.backupsDir,
       lockFile: ctx.lockFile,
@@ -1053,9 +1087,18 @@ function restoreOnUninstallSync() {
         { kind: 'extension', file: path.join(kimiDir, 'dist', 'extension.js') },
         { kind: 'package', file: pkgFile },
       ],
-      onPackageRestored: (pkg) => scanCache.syncManifestCache(pkg, ctx.userDataDir),
+      onPackageRestored: syncRestoredPackage,
     });
-    writeLog(res);
+    // 线上 package 已是官方字节、事务未走 onAfterWrite 时，在事务锁外补同步并串行取同一把写锁
+    if (!cacheReport && res.ok && fs.existsSync(pkgFile)) {
+      try {
+        scanCache.withCacheLockSync(ctx.lockFile, () => syncRestoredPackage(pkgFile));
+      } catch (e) {
+        cacheReport = { cacheRootExists: true, candidateFiles: 0, matchedFiles: 0, updatedFiles: 0, unchangedFiles: 0, skipped: [{ file: ctx.lockFile, reason: 'lock-unavailable' }], errors: [{ file: ctx.lockFile, stage: 'lock', code: e.code || null, message: String(e.message || e) }] };
+        diagnoseScanCacheReport(cacheReport);
+      }
+    }
+    writeLog({ ...res, scanCache: cacheReport });
   } catch (e) {
     writeLog({ ok: false, reason: e.message });
   }

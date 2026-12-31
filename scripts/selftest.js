@@ -203,8 +203,8 @@ function runDomTest() {
 }
 check('模拟 DOM：翻译文本/属性/动态节点/正则/弯撇号，跳过代码与可编辑区', runDomTest());
 
-// ── 扫描缓存同步测试（保留） ──
-function runScanCacheTest() {
+// ── 扫描缓存同步：原子写、一致不写、严格匹配与结构化报告 ──
+function runScanScenario(fn) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-scan-cache-'));
   try {
     const extDir = path.join(tmp, 'exts', 'moonshot-ai.kimi-code-0.11.4');
@@ -213,32 +213,168 @@ function runScanCacheTest() {
     fs.mkdirSync(extDir, { recursive: true });
     fs.mkdirSync(profDir, { recursive: true });
     const pkgFile = path.join(extDir, 'package.json');
-    fs.writeFileSync(pkgFile, JSON.stringify({
+    const pkgObj = {
       name: 'kimi-code', publisher: 'moonshot-ai', version: '0.11.4',
+      enabledApiProposals: ['exampleProposal@1.0.0'],
       __metadata: { size: 123 }, contributes: { commands: [{ command: 'k.open', title: '在新标签页中打开' }] },
-    }), 'utf8');
-    const loc = '/c' + extDir.slice(1).replace(/\\/g, '/');
+    };
+    fs.writeFileSync(pkgFile, JSON.stringify(pkgObj), 'utf8');
+    const loc = '/' + extDir.replace(/\\/g, '/');
     const mkCache = () => ({
       result: [
         { identifier: { id: 'other.ext' }, location: { path: '/c/other' }, manifest: { name: 'other' } },
         { identifier: { id: 'moonshot-ai.kimi-code' }, location: { path: loc }, manifest: { name: 'kimi-code', stale: true } },
       ],
     });
-    const zhCache = path.join(profDir, 'extensions.user.zh-cn.cache');
-    const enCache = path.join(profDir, 'extensions.user.cache');
-    const builtinCache = path.join(profDir, 'extensions.builtin.cache');
-    fs.writeFileSync(zhCache, JSON.stringify(mkCache()), 'utf8');
-    fs.writeFileSync(enCache, JSON.stringify(mkCache()), 'utf8');
-    fs.writeFileSync(builtinCache, JSON.stringify(mkCache()), 'utf8');
-    const n = scanCache.syncManifestCache(pkgFile, userData, 'win32');
-    const km = JSON.parse(fs.readFileSync(zhCache, 'utf8')).result[1].manifest;
-    return n === 2 && km.contributes.commands[0].title === '在新标签页中打开' && km.__metadata === undefined &&
-      !fs.readFileSync(builtinCache, 'utf8').includes('在新标签页中打开');
+    const writeCache = (file, data) => { fs.writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data), 'utf8'); };
+    const readTarget = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).result.find((it) => it.identifier && it.identifier.id === 'moonshot-ai.kimi-code');
+    const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+    fn({ tmp, extDir, userData, profDir, pkgFile, loc, mkCache, writeCache, readTarget, assert });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, detail: e && e.message };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
-check('扫描缓存同步：只更新用户语言缓存的 Kimi manifest，不动内置缓存', runScanCacheTest());
+
+let scanR = runScanScenario(({ loc, profDir, pkgFile, mkCache, writeCache, readTarget, userData, assert }) => {
+  const secondProf = path.join(path.dirname(profDir), 'profile-two');
+  fs.mkdirSync(secondProf, { recursive: true });
+  const zhCache = path.join(profDir, 'extensions.user.zh-cn.cache');
+  const enCache = path.join(profDir, 'extensions.user.cache');
+  const p2Cache = path.join(secondProf, 'extensions.user.cache');
+  const builtinCache = path.join(profDir, 'extensions.builtin.cache');
+  const c1 = mkCache();
+  // 缺少 identifier 的同路径项不能被当作目标项修改
+  c1.result.push({ location: { path: loc }, manifest: { name: 'no-id-sentinel' } });
+  writeCache(zhCache, c1);
+  writeCache(enCache, mkCache());
+  writeCache(p2Cache, mkCache());
+  writeCache(builtinCache, mkCache());
+  const r = scanCache.syncManifestCache(pkgFile, userData, 'win32');
+  const km = readTarget(zhCache).manifest;
+  assert(r.candidateFiles === 3 && r.matchedFiles === 3 && r.updatedFiles === 3 && r.unchangedFiles === 0 && r.errors.length === 0, '报告计数错误: ' + JSON.stringify(r));
+  assert(km.contributes.commands[0].title === '在新标签页中打开' && km.__metadata === undefined && km.originalEnabledApiProposals[0] === 'exampleProposal@1.0.0' && km.enabledApiProposals[0] === 'exampleProposal', 'manifest 规范化不符');
+  assert(readTarget(p2Cache).manifest.contributes && readTarget(enCache).manifest.contributes, '多配置档未全部同步');
+  assert(JSON.parse(fs.readFileSync(zhCache, 'utf8')).result[2].manifest.name === 'no-id-sentinel', '缺 identifier 项不应修改');
+  assert(!fs.readFileSync(builtinCache, 'utf8').includes('在新标签页中打开'), '内置缓存被误改');
+});
+check('扫描缓存：多配置档/多语言更新、规范化与严格 ID+路径匹配', scanR.ok, scanR.detail);
+
+scanR = runScanScenario(({ profDir, pkgFile, mkCache, writeCache, userData, assert }) => {
+  const f = path.join(profDir, 'extensions.user.cache');
+  writeCache(f, mkCache());
+  const r1 = scanCache.syncManifestCache(pkgFile, userData, 'win32');
+  const mtime1 = fs.statSync(f).mtimeMs;
+  let writes = 0;
+  const r2 = scanCache.syncManifestCache(pkgFile, userData, 'win32', { atomicWriteSync: () => { writes++; } });
+  assert(r1.updatedFiles === 1 && r2.matchedFiles === 1 && r2.unchangedFiles === 1 && r2.updatedFiles === 0, '一致不写报告错误');
+  assert(writes === 0 && fs.statSync(f).mtimeMs === mtime1, '已一致缓存仍被写盘');
+});
+check('扫描缓存：manifest 已一致时不创建写入（mtime 与写入次数不变）', scanR.ok, scanR.detail);
+
+scanR = runScanScenario(({ profDir, pkgFile, mkCache, writeCache, userData, assert }) => {
+  const f = path.join(profDir, 'extensions.user.cache');
+  writeCache(f, mkCache());
+  scanCache.syncManifestCache(pkgFile, userData, 'win32');
+  const c = JSON.parse(fs.readFileSync(f, 'utf8'));
+  c.result.push(JSON.parse(JSON.stringify(c.result[1])));
+  c.result[1].manifest = { name: 'partially-stale' };
+  writeCache(f, c);
+  let writes = 0;
+  const orig = require('../lib/transaction').atomicWriteSync;
+  const r = scanCache.syncManifestCache(pkgFile, userData, 'win32', { atomicWriteSync: (file, data) => { writes++; orig(file, data); } });
+  const after = JSON.parse(fs.readFileSync(f, 'utf8')).result.filter((it) => it.identifier && it.identifier.id === 'moonshot-ai.kimi-code');
+  assert(r.matchedFiles === 1 && r.updatedFiles === 1 && r.unchangedFiles === 0 && writes === 1, '部分一致未按单文件写一次: ' + JSON.stringify(r));
+  assert(after.length === 2 && after.every((it) => it.manifest.contributes && !it.manifest.stale), '同文件多个目标项未全部处理');
+});
+check('扫描缓存：同文件部分一致时只改不一致项且整文件只写一次', scanR.ok, scanR.detail);
+
+scanR = runScanScenario(({ pkgFile, userData, assert }) => {
+  fs.rmSync(path.join(userData, 'CachedProfilesData'), { recursive: true, force: true });
+  const r = scanCache.syncManifestCache(pkgFile, userData, 'win32');
+  assert(r.cacheRootExists === false && r.candidateFiles === 0 && r.updatedFiles === 0 && r.errors.length === 0, '无缓存根目录不应记为写失败');
+  assert(r.skipped.some((s) => s.reason === 'cache-root-missing'), '缺少 cache-root-missing 跳过原因');
+});
+check('扫描缓存：缓存根目录不存在时明确跳过且不抛错', scanR.ok, scanR.detail);
+
+scanR = runScanScenario(({ userData, profDir, pkgFile, mkCache, writeCache, readTarget, assert }) => {
+  const p2 = path.join(path.dirname(profDir), 'p2');
+  fs.mkdirSync(p2, { recursive: true });
+  writeCache(path.join(profDir, 'extensions.user.zh-cn.cache'), '{broken-json');
+  writeCache(path.join(profDir, 'extensions.user.en.cache'), { result: {} });
+  const good = path.join(p2, 'extensions.user.cache');
+  writeCache(good, mkCache());
+  const r = scanCache.syncManifestCache(pkgFile, userData, 'win32');
+  assert(r.updatedFiles === 1 && r.errors.length === 0 && readTarget(good).manifest.contributes, '坏缓存不应影响其他合法缓存');
+  assert(r.skipped.some((s) => s.reason === 'invalid-json') && r.skipped.some((s) => s.reason === 'invalid-structure'), '坏 JSON/结构原因未分别报告');
+});
+check('扫描缓存：损坏 JSON 与无效 result 结构分别报告并隔离', scanR.ok, scanR.detail);
+
+scanR = runScanScenario(({ profDir, pkgFile, mkCache, writeCache, readTarget, userData, assert }) => {
+  const bad = path.join(profDir, 'extensions.user.bad.cache');
+  const good = path.join(profDir, 'extensions.user.cache');
+  writeCache(bad, mkCache());
+  writeCache(good, mkCache());
+  const beforeBad = fs.readFileSync(bad, 'utf8');
+  const origRename = fs.renameSync;
+  fs.renameSync = (src, dst) => {
+    if (path.resolve(dst) === path.resolve(bad)) { const e = new Error('injected busy'); e.code = 'EPERM'; throw e; }
+    return origRename(src, dst);
+  };
+  let r;
+  try { r = scanCache.syncManifestCache(pkgFile, userData, 'win32'); } finally { fs.renameSync = origRename; }
+  assert(r.updatedFiles === 1 && r.matchedFiles === 2, '原子失败时其他文件应继续更新: ' + JSON.stringify(r));
+  assert(fs.readFileSync(bad, 'utf8') === beforeBad && readTarget(good).manifest.contributes, '写失败原缓存未保持完整');
+  assert(r.errors.some((e) => e.stage === 'write-cache' && e.code === 'EPERM'), '写失败未保留 stage/code');
+  assert(!fs.readdirSync(profDir).some((n) => n.includes('.kztmp-')), '失败后残留临时文件');
+});
+check('扫描缓存：原子写失败保留原文件、清理临时文件并报告错误', scanR.ok, scanR.detail);
+
+scanR = runScanScenario(({ tmp, pkgFile, userData, assert }) => {
+  const r1 = scanCache.syncManifestCache(null, userData, 'win32');
+  const r2 = scanCache.syncManifestCache(path.join(tmp, 'missing-package.json'), userData, 'win32');
+  assert(r1.skipped.some((s) => s.reason === 'invalid-arguments'), '参数不足未报告');
+  assert(r2.errors.some((e) => e.stage === 'read-manifest') && r2.skipped.some((s) => s.reason === 'manifest-unreadable'), '目标 package 读取失败未报告');
+});
+check('扫描缓存：参数不足与目标 package.json 读取失败返回报告不抛出', scanR.ok, scanR.detail);
+
+async function runScanConcurrencyTest() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-scan-concurrent-'));
+  try {
+    const extDir = path.join(tmp, 'moonshot-ai.kimi-code-0.11.5');
+    const userData = path.join(tmp, 'UserData');
+    const profDir = path.join(userData, 'CachedProfilesData', '__default__profile__');
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.mkdirSync(profDir, { recursive: true });
+    const pkgFile = path.join(extDir, 'package.json');
+    fs.writeFileSync(pkgFile, JSON.stringify({ name: 'kimi-code', publisher: 'moonshot-ai', version: '0.11.5', contributes: { commands: [{ title: '在新标签页中打开' }] } }));
+    const cacheFile = path.join(profDir, 'extensions.user.zh-cn.cache');
+    const loc = '/' + extDir.replace(/\\/g, '/');
+    fs.writeFileSync(cacheFile, JSON.stringify({ input: { type: 1 }, result: [{ identifier: { id: 'moonshot-ai.kimi-code' }, location: { path: loc }, manifest: { name: 'stale' } }] }));
+
+    const modPath = require.resolve('../lib/scanCache.js');
+    const childSrc = `const s=require(${JSON.stringify(modPath)}); for(let i=0;i<25;i++){const r=s.syncManifestCache(${JSON.stringify(pkgFile)},${JSON.stringify(userData)},'win32'); if(r.errors.length) throw new Error(JSON.stringify(r.errors));}`;
+    await Promise.all([0, 1, 2, 3].map(() => new Promise((resolve, reject) => {
+      const cp = spawn(process.execPath, ['-e', childSrc], { stdio: 'pipe' });
+      let err = '';
+      cp.stderr.on('data', (d) => { err += d.toString(); });
+      cp.on('error', reject);
+      cp.on('exit', (code) => code === 0 ? resolve() : reject(new Error('并发子进程退出码 ' + code + ': ' + err)));
+    })));
+    const finalData = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    const item = finalData.result.find((it) => it.identifier && it.identifier.id === 'moonshot-ai.kimi-code');
+    const noTmp = !fs.readdirSync(profDir).some((n) => n.includes('.kztmp-'));
+    check('多进程并发同步同一缓存：原子写无损坏、最终 manifest 一致且无临时文件残留',
+      finalData.input && finalData.input.type === 1 && item.manifest.contributes.commands[0].title === '在新标签页中打开' && noTmp);
+  } catch (e) {
+    check('多进程并发同步同一缓存', false, e.message);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 
 // ── 流式行为 12 组与锚点分支 ──
 const streamSafeCases = [
@@ -625,6 +761,68 @@ async function runCoreTests() {
       baselineStore.isSelfRemovedFromManifest(mf1, 'jiakeniu.kimi-code-zh-hans') === false &&
       baselineStore.isSelfRemovedFromManifest(mf2, 'jiakeniu.kimi-code-zh-hans') === true &&
       baselineStore.isSelfRemovedFromManifest(path.join(tmp, 'missing.json'), 'jiakeniu.kimi-code-zh-hans') === false);
+    await runScanConcurrencyTest();
+    await runScanLockInterleaveTest();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+async function runScanLockInterleaveTest() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-scan-interleave-'));
+  try {
+    const extDir = path.join(tmp, 'moonshot-ai.kimi-code-0.11.5');
+    const userData = path.join(tmp, 'UserData');
+    const profDir = path.join(userData, 'CachedProfilesData', '__default__profile__');
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.mkdirSync(profDir, { recursive: true });
+    const pkgFile = path.join(extDir, 'package.json');
+    const cnPkg = { name: 'kimi-code', publisher: 'moonshot-ai', version: '0.11.5', contributes: { commands: [{ title: '中文标题' }] } };
+    const enPkg = { name: 'kimi-code', publisher: 'moonshot-ai', version: '0.11.5', contributes: { commands: [{ title: 'English Title' }] } };
+    fs.writeFileSync(pkgFile, JSON.stringify(cnPkg));
+    const cacheFile = path.join(profDir, 'extensions.user.cache');
+    const loc = '/' + extDir.replace(/\\/g, '/');
+    fs.writeFileSync(cacheFile, JSON.stringify({ result: [{ identifier: { id: 'moonshot-ai.kimi-code' }, location: { path: loc }, manifest: { title: 'stale' } }] }));
+    scanCache.syncManifestCache(pkgFile, userData, 'win32');
+    const lockFile = path.join(tmp, 'backups', '.write.lock');
+
+    let releaseReadSignal;
+    const aRead = new Promise((r) => { releaseReadSignal = r; });
+    let aReturned = false;
+    let bOvertook = false;
+    // A 在共享锁内读到中文旧 manifest，延迟 350ms 再写缓存
+    const taskA = scanCache.withCacheLock(lockFile, async () => {
+      const staleRead = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+      releaseReadSignal();
+      await new Promise((r) => setTimeout(r, 350));
+      const d = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+      for (const it of d.result) if (it.identifier && it.identifier.id === 'moonshot-ai.kimi-code') it.manifest = staleRead;
+      txn.atomicWriteSync(cacheFile, JSON.stringify(d));
+      aReturned = true;
+    });
+    await aRead;
+    // B 同时做英文还原本应等待 A 释放锁；无锁时 B 会先写完再被 A 的中文覆盖
+    const taskB = scanCache.withCacheLock(lockFile, () => {
+      bOvertook = !aReturned;
+      fs.writeFileSync(pkgFile, JSON.stringify(enPkg));
+      scanCache.syncManifestCache(pkgFile, userData, 'win32');
+    });
+    await Promise.all([taskA, taskB]);
+    const finalTitle = JSON.parse(fs.readFileSync(cacheFile, 'utf8')).result[0].manifest.contributes.commands[0].title;
+    check('共享写锁交错回归：A 延迟写旧中文时被 B 串行，最终缓存跟随 B 的英文',
+      !bOvertook && finalTitle === 'English Title' && !fs.existsSync(lockFile));
+
+    // 锁被外部占用且短超时：withCacheLock 抛 LOCK_TIMEOUT，供调用方降级继续
+    const held = txn.acquireLockSync(lockFile);
+    let lockTimeoutCode = null;
+    try {
+      await scanCache.withCacheLock(lockFile, () => { throw new Error('不应进入回调'); }, { timeoutMs: 120, staleMs: 60000 });
+    } catch (e) { lockTimeoutCode = e.code; } finally {
+      held.release();
+    }
+    check('共享写锁超时返回 LOCK_TIMEOUT，可由重载调用方捕获降级', lockTimeoutCode === 'LOCK_TIMEOUT');
+  } catch (e) {
+    check('共享写锁交错回归', false, e.message);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
