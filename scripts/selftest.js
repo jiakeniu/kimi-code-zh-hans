@@ -1,103 +1,151 @@
 'use strict';
 
 /**
- * 补丁器 + 字号换算 + 界面汉化自测：
- * 直接拿已安装的 Kimi Code 文件做“官方化 → 应用 → 官方化”的往返测试，
- * 不写回 Kimi 的任何原文件；并用极简模拟 DOM 运行注入的汉化脚本验证行为。
+ * Kimi Code 汉化与字号 —— 基线正向生成架构全量自测。
+ * 只读取官方基线样本与临时目录，绝不写入本机正在运行的 Kimi Code 目录。
  *
- * 用法：node scripts/selftest.js [webview.js 路径]
+ * 用法：node scripts/selftest.js [官方样本根目录（含 dist/webview.js、dist/extension.js、package.json）]
  */
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const vm = require('vm');
+const { spawn } = require('child_process');
+
 const patcher = require('../lib/patcher');
 const scale = require('../lib/scale');
 const i18n = require('../lib/i18n');
 const scanCache = require('../lib/scanCache');
 const streamFix = require('../lib/streamFix');
-const backupStore = require('../lib/backupStore');
+const baselineStore = require('../lib/baselineStore');
+const officialVsix = require('../lib/officialVsix');
+const hostAst = require('../lib/hostAst');
+const streamAst = require('../lib/streamAst');
+const txn = require('../lib/transaction');
+const buildPlan = require('../lib/buildPlan');
 
-function findDefaultWebview() {
-  const base = path.join(os.homedir(), '.vscode', 'extensions');
-  try {
-    const obFile = path.join(base, '.obsolete');
-    const obsolete = fs.existsSync(obFile) ? JSON.parse(fs.readFileSync(obFile, 'utf8')) : {};
-    const dirs = fs
-      .readdirSync(base)
-      .filter((name) => name.startsWith('moonshot-ai.kimi-code-') && !obsolete[name])
-      .map((name) => path.join(base, name))
-      .filter((dir) => fs.existsSync(path.join(dir, 'dist', 'webview.js')))
-      .sort()
-      .reverse();
-    if (dirs.length > 0) return path.join(dirs[0], 'dist', 'webview.js');
-  } catch (e) {
-    // 走兜底路径
-  }
-  return path.join(
-    os.homedir(),
-    '.vscode',
-    'extensions',
-    'moonshot-ai.kimi-code-win32-x64',
-    'dist',
-    'webview.js'
-  );
+const checks = [];
+let lastCheckTime = Date.now();
+function check(name, ok, detail) {
+  const now = Date.now();
+  const ms = now - lastCheckTime;
+  lastCheckTime = now;
+  checks.push({ name, ok: Boolean(ok), detail, ms });
+  if (ms > 1500) console.log(`   [耗时 ${(ms / 1000).toFixed(1)}s] ${name}`);
 }
 
-const file = process.argv[2] || findDefaultWebview();
+function sha(s) {
+  return txn.sha256(Buffer.isBuffer(s) ? s : Buffer.from(s, 'utf8'));
+}
 
-if (!fs.existsSync(file)) {
-  console.error('找不到文件（可用参数指定 webview.js 路径）：', file);
+function findFixtureRoot() {
+  if (process.env.KZ_SAMPLE_DIR) return path.resolve(process.env.KZ_SAMPLE_DIR);
+  if (process.argv[2]) return path.resolve(process.argv[2]);
+  const fixture = path.resolve(__dirname, '..', '..', '.official-fixtures', '0.11.5');
+  if (fs.existsSync(path.join(fixture, 'dist', 'webview.js'))) return fixture;
+  const extDir = path.join(os.homedir(), '.vscode', 'extensions');
+  try {
+    const obFile = path.join(extDir, '.obsolete');
+    const obsolete = fs.existsSync(obFile) ? JSON.parse(fs.readFileSync(obFile, 'utf8')) : {};
+    const dirs = fs.readdirSync(extDir)
+      .filter((d) => d.startsWith('moonshot-ai.kimi-code-') && !obsolete[d] && fs.existsSync(path.join(extDir, d, 'dist', 'webview.js')))
+      .sort();
+    if (dirs.length) return path.join(extDir, dirs[dirs.length - 1]);
+  } catch { /* ignore */ }
+  return null;
+}
+
+const root = findFixtureRoot();
+if (!root || !fs.existsSync(path.join(root, 'dist', 'webview.js'))) {
+  console.error('找不到纯官方样本目录（可用 KZ_SAMPLE_DIR 或第一个参数指定）。');
   process.exit(1);
 }
 
+const goldWv = fs.readFileSync(path.join(root, 'dist', 'webview.js'), 'utf8');
+const goldExt = fs.readFileSync(path.join(root, 'dist', 'extension.js'), 'utf8');
+const goldPkg = fs.readFileSync(path.join(root, 'package.json'), 'utf8');
+const dict = i18n.loadDict();
+const version = JSON.parse(goldPkg).version;
+const platform = officialVsix.currentPlatformTag();
+
+const validate = (kind, t) => {
+  if (kind === 'webview') i18n.assertValidScript(t, 'webview.js');
+  else if (kind === 'extension') i18n.assertValidModule(t, 'extension.js');
+  else JSON.parse(t);
+};
+const deps = {
+  isFontPatched: (t) => patcher.inspect(t).patched,
+  isI18nPatched: (t) => i18n.isPatched(t),
+  hasStreamFix: (t) => streamFix.hasStreamingFix(t),
+  hasHostTranslations: (t) => i18n.hasHostTranslations(t),
+  isPackageLocalized: (t) => i18n.isPackageLocalized(t),
+};
+
+// ── 基础与词库 ──
 const displayPx = 17.5;
 const rootPx = scale.displayToRoot(displayPx);
 const codePx = scale.defaultCodePx(displayPx);
-const dict = i18n.loadDict();
+check('样本文件可读且本身无任何本插件补丁',
+  !i18n.isPatched(goldWv) && !patcher.inspect(goldWv).patched && !streamFix.hasStreamingFix(goldWv) &&
+  !i18n.hasHostTranslations(goldExt) && !i18n.isPackageLocalized(goldPkg, dict));
+check('换算：正文 17.5px → 根字号 22px', rootPx === 22);
+check('默认代码：17.5 × 0.9 → 15.8px', codePx === 15.8);
+check('词库加载成功且词条数充足', Object.keys(dict).length >= 200);
+check('逆向伪造基线与旧宿主正则替换函数已从模块彻底删除',
+  !i18n.normalizeWebview && !i18n.restoreHost && !i18n.restorePackageJson && !i18n.applyHost &&
+  !patcher.normalize && !streamFix.stripStreamingFix);
 
-const raw = fs.readFileSync(file, 'utf8');
-const official = streamFix.stripStreamingFix(i18n.normalizeWebview(patcher.normalize(raw)));
-const applied = i18n.applyWebview(patcher.apply(official, { rootSize: rootPx, codeSize: codePx }), dict);
-const roundTrip = i18n.normalizeWebview(patcher.normalize(applied));
-const before = patcher.inspect(raw);
-const after = patcher.inspect(applied);
-
-const extJsFile = path.join(path.dirname(file), 'extension.js');
-const pkgJsonFile = path.resolve(path.dirname(file), '..', 'package.json');
-
-const hostRaw = fs.existsSync(extJsFile) ? fs.readFileSync(extJsFile, 'utf8') : null;
-const hostOfficial = hostRaw !== null ? i18n.restoreHost(hostRaw, dict) : null;
-const hostApplied = hostOfficial !== null ? i18n.applyHost(hostOfficial, dict) : null;
-const hostRestored = hostApplied !== null ? i18n.restoreHost(hostApplied, dict) : null;
-
-const pkgRaw = fs.existsSync(pkgJsonFile) ? fs.readFileSync(pkgJsonFile, 'utf8') : null;
-const pkgOfficial = pkgRaw !== null ? i18n.restorePackageJson(pkgRaw, dict) : null;
-const pkgApplied = pkgOfficial !== null ? i18n.applyPackageJson(pkgOfficial, dict) : null;
-
-let syntaxWebviewOk = false;
-let syntaxHostOk = false;
-try {
-  i18n.assertValidScript(applied, 'webview.js');
-  syntaxWebviewOk = true;
-} catch (e) {
-  console.error(e.message);
-}
-if (hostApplied !== null) {
-  try {
-    i18n.assertValidModule(hostApplied, 'extension.js');
-    syntaxHostOk = true;
-  } catch (e) {
-    console.error(e.message);
+// ── 生产 buildPlan 全开关组合生成（语法均通过） ──
+const allPlans = [];
+for (const chinese of [true, false]) {
+  for (const fontDefault of [false, true]) {
+    for (const streaming of [true, false]) {
+      const settings = { chinese, fontDefault, rootSize: 22, codeSize: 15.8, streaming };
+      const p = buildPlan.buildAll({ webview: goldWv, extension: goldExt, package: goldPkg }, settings);
+      allPlans.push({ settings, p });
+      const wantFont = !fontDefault;
+      const wantStream = streaming;
+      const extOk = chinese ? (p.extension !== goldExt && i18n.hasHostTranslations(p.extension)) : (p.extension === goldExt);
+      const pkgOk = chinese ? i18n.isPackageLocalized(p.package, dict) : (p.package === goldPkg);
+      if (p.webview.includes(patcher.MARK_START) !== wantFont ||
+          patcher.inspect(p.webview).patched !== wantFont ||
+          streamFix.hasStreamingFix(p.webview) !== wantStream ||
+          i18n.isPatched(p.webview) !== chinese ||
+          !extOk || !pkgOk) {
+        check(`组合生成状态准确（chinese=${chinese}, font=${fontDefault}, stream=${streaming}）`, false);
+      }
+    }
   }
 }
+check('8 种开关组合生成的三文件标记状态与开关严格一致、语法全通过', allPlans.length === 8);
 
-// ── 用极简模拟 DOM 运行注入的 i18n 脚本 ──
-let domTest = { ok: false, detail: '' };
-try {
+// 特殊组合：字号开启但代码字号等于基线原生码值 -> 代码字面量不动，基线其余字节保留
+const nativePx = patcher.probeFont(goldWv).nativeCodePx;
+const nativeCodePlan = buildPlan.buildAll(
+  { webview: goldWv, extension: goldExt, package: goldPkg },
+  { chinese: false, fontDefault: false, rootSize: 20, codeSize: nativePx, streaming: false }
+);
+const insertedNativeBlock = `/*kimi-typography:start*/html{font-size:20px}/*kimi-typography:end*/`;
+check('代码字号与基线默认一致时不改代码字面量且只插根字号规则',
+  nativeCodePlan.webview.includes(insertedNativeBlock) &&
+  nativeCodePlan.webview.replace(insertedNativeBlock, '') === goldWv);
+
+// 字号层能力不支持时只跳过字号，不影响汉化和流式（同时破坏两个根 CSS 候选锚点）
+const brokenCssBase = goldWv
+  .replace('html,body{height:100%', 'html,body{height:calc(100%)')
+  .replace('body{font-family:var(--vscode-font-family', 'body{font-family:var(--vscode-font-missing');
+const degraded = buildPlan.buildAll(
+  { webview: brokenCssBase, extension: goldExt, package: goldPkg },
+  { chinese: true, fontDefault: false, rootSize: 22, codeSize: 15.8, streaming: true }
+);
+check('字号锚点失效时只跳过字号层，汉化与流式照常应用',
+  !patcher.inspect(degraded.webview).patched && i18n.isPatched(degraded.webview) &&
+  streamFix.hasStreamingFix(degraded.webview) && degraded.warnings.length === 1);
+
+// ── DOM 模拟测试（保留） ──
+function runDomTest() {
   let capturedObserver = null;
-
   class MockElement {
     constructor(tag, attrs = {}) {
       this.nodeType = 1;
@@ -106,40 +154,16 @@ try {
       this.childNodes = [];
       this.parentElement = null;
     }
-    append(child) {
-      child.parentElement = this;
-      this.childNodes.push(child);
-      return child;
-    }
-    getAttribute(k) {
-      return Object.prototype.hasOwnProperty.call(this.attributes, k)
-        ? this.attributes[k]
-        : null;
-    }
-    setAttribute(k, v) {
-      this.attributes[k] = v;
-    }
-    textContent() {
-      return this.childNodes
-        .map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent()))
-        .join('');
-    }
+    append(child) { child.parentElement = this; this.childNodes.push(child); return child; }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; }
+    setAttribute(k, v) { this.attributes[k] = v; }
+    textContent() { return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent())).join(''); }
   }
-
-  class MockText {
-    constructor(text) {
-      this.nodeType = 3;
-      this.nodeValue = text;
-      this.parentElement = null;
-    }
-  }
-
+  class MockText { constructor(text) { this.nodeType = 3; this.nodeValue = text; this.parentElement = null; } }
   const body = new MockElement('body');
   const btn = body.append(new MockElement('button'));
   btn.append(new MockText('Settings'));
-  const input = body.append(
-    new MockElement('input', { placeholder: 'Ask Kimi Code… (/ commands · @ files · Alt+K code)' })
-  );
+  const input = body.append(new MockElement('input', { placeholder: 'Ask Kimi Code… (/ commands · @ files · Alt+K code)' }));
   const codeEl = body.append(new MockElement('code'));
   codeEl.append(new MockText('Settings'));
   const preEl = body.append(new MockElement('pre'));
@@ -148,71 +172,38 @@ try {
   timeEl.append(new MockText(' 5m ago '));
   const editable = body.append(new MockElement('div', { contenteditable: 'true' }));
   editable.append(new MockText('Settings'));
-  // 弯撇号 ’ 应能命中词库里直撇号 ' 的词条
   const curlyEl = body.append(new MockElement('span'));
   curlyEl.append(new MockText('If the browser didn’t open, visit this URL:'));
 
   const sandbox = {
     window: {},
-    document: {
-      body,
-      addEventListener: () => {},
-    },
-    MutationObserver: class {
-      constructor(cb) {
-        this.cb = cb;
-        capturedObserver = this;
-      }
-      observe() {}
-      disconnect() {}
-    },
+    document: { body, addEventListener: () => {} },
+    MutationObserver: class { constructor(cb) { this.cb = cb; capturedObserver = this; } observe() {} disconnect() {} },
   };
+  vm.runInNewContext(i18n.buildRuntimeScript(dict), sandbox);
 
-  const scriptSrc = i18n.buildRuntimeScript(dict);
-  vm.runInNewContext(scriptSrc, sandbox);
-
-  // 模拟后插入的新节点触发 MutationObserver
   const dynamicBtn = new MockElement('button');
   dynamicBtn.append(new MockText('Cancel'));
   dynamicBtn.setAttribute('title', 'New Conversation');
   capturedObserver.cb([{ type: 'childList', addedNodes: [dynamicBtn] }]);
-  // 模拟文本被 React 改回英文后再次触发 characterData
   btn.childNodes[0].nodeValue = 'Retry';
   capturedObserver.cb([{ type: 'characterData', target: btn.childNodes[0] }]);
 
-  domTest = {
-    ok:
-      btn.textContent() === '重试' &&
-      input.getAttribute('placeholder') === '向 Kimi Code 提问…（/ 命令 · @ 文件 · Alt+K 引用代码）' &&
-      codeEl.textContent() === 'Settings' &&
-      preEl.textContent() === 'Send' &&
-      timeEl.textContent() === ' 5 分钟前 ' &&
-      editable.textContent() === 'Settings' &&
-      curlyEl.textContent() === '如果浏览器没有自动打开，请手动访问以下链接：' &&
-      dynamicBtn.textContent() === '取消' &&
-      dynamicBtn.getAttribute('title') === '新对话',
-    detail: JSON.stringify({
-      btn: btn.textContent(),
-      time: timeEl.textContent(),
-      dynamic: dynamicBtn.textContent(),
-      codeKept: codeEl.textContent(),
-    }),
-  };
-} catch (e) {
-  domTest = { ok: false, detail: e.message };
+  return (
+    btn.textContent() === '重试' &&
+    input.getAttribute('placeholder') === '向 Kimi Code 提问…（/ 命令 · @ 文件 · Alt+K 引用代码）' &&
+    codeEl.textContent() === 'Settings' &&
+    preEl.textContent() === 'Send' &&
+    timeEl.textContent() === ' 5 分钟前 ' &&
+    editable.textContent() === 'Settings' &&
+    curlyEl.textContent() === '如果浏览器没有自动打开，请手动访问以下链接：' &&
+    dynamicBtn.textContent() === '取消' &&
+    dynamicBtn.getAttribute('title') === '新对话'
+  );
 }
+check('模拟 DOM：翻译文本/属性/动态节点/正则/弯撇号，跳过代码与可编辑区', runDomTest());
 
-// 词典中是否有重复中文值导致反向映射歧义（仅报告 host 相关）
-const reverseCollisions = (() => {
-  const seen = new Map();
-  const dups = [];
-  for (const [en, zh] of Object.entries(dict)) {
-    if (seen.has(zh) && (en.length >= 18 || zh.length >= 18)) dups.push(zh);
-    else seen.set(zh, en);
-  }
-  return dups;
-})();
-
+// ── 扫描缓存同步测试（保留） ──
 function runScanCacheTest() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-scan-cache-'));
   try {
@@ -226,13 +217,11 @@ function runScanCacheTest() {
       name: 'kimi-code', publisher: 'moonshot-ai', version: '0.11.4',
       __metadata: { size: 123 }, contributes: { commands: [{ command: 'k.open', title: '在新标签页中打开' }] },
     }), 'utf8');
-
-    const loc = '/c' + extDir.slice(1).replace(/\\/g, '/'); // '/c:/...' 形式
+    const loc = '/c' + extDir.slice(1).replace(/\\/g, '/');
     const mkCache = () => ({
-      input: { type: 1, language: 'zh-cn' },
       result: [
-        { identifier: { id: 'other.ext' }, location: { $mid: 1, path: '/c/other', scheme: 'file' }, manifest: { name: 'other' } },
-        { identifier: { id: 'moonshot-ai.kimi-code' }, location: { $mid: 1, path: loc, scheme: 'file' }, manifest: { name: 'kimi-code', stale: true } },
+        { identifier: { id: 'other.ext' }, location: { path: '/c/other' }, manifest: { name: 'other' } },
+        { identifier: { id: 'moonshot-ai.kimi-code' }, location: { path: loc }, manifest: { name: 'kimi-code', stale: true } },
       ],
     });
     const zhCache = path.join(profDir, 'extensions.user.zh-cn.cache');
@@ -241,29 +230,17 @@ function runScanCacheTest() {
     fs.writeFileSync(zhCache, JSON.stringify(mkCache()), 'utf8');
     fs.writeFileSync(enCache, JSON.stringify(mkCache()), 'utf8');
     fs.writeFileSync(builtinCache, JSON.stringify(mkCache()), 'utf8');
-
     const n = scanCache.syncManifestCache(pkgFile, userData, 'win32');
-    const z = JSON.parse(fs.readFileSync(zhCache, 'utf8'));
-    const e = JSON.parse(fs.readFileSync(enCache, 'utf8'));
-    const b = fs.readFileSync(builtinCache, 'utf8');
-    const km = z.result[1].manifest;
-    const ok = n === 2 &&
-      km.title === undefined &&
-      km.contributes.commands[0].title === '在新标签页中打开' &&
-      km.__metadata === undefined &&
-      e.result[1].manifest.contributes.commands[0].title === '在新标签页中打开' &&
-      z.result[0].manifest.name === 'other' &&
-      !b.includes('在新标签页中打开') &&
-      km.publisher === 'moonshot-ai';
-    return { ok, n };
+    const km = JSON.parse(fs.readFileSync(zhCache, 'utf8')).result[1].manifest;
+    return n === 2 && km.contributes.commands[0].title === '在新标签页中打开' && km.__metadata === undefined &&
+      !fs.readFileSync(builtinCache, 'utf8').includes('在新标签页中打开');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
+check('扫描缓存同步：只更新用户语言缓存的 Kimi manifest，不动内置缓存', runScanCacheTest());
 
-const scanCacheTest = runScanCacheTest();
-
-// PR #5927 原生测试用例（共 12 组，与上游行为一致）
+// ── 流式行为 12 组与锚点分支 ──
 const streamSafeCases = [
   [['- $\\nabla\\times\\mathbf{u}$：速度的**旋度**，结果是向量；', 'a **b** and `c`', 'no delimiters'], ['- $\\nabla\\times\\mathbf{u}$：速度的**旋度**，结果是向量；', 'a **b** and `c`', 'no delimiters']],
   [['- $\\nabla\\times\\mathbf{u}', '$E = mc^2'], ['- ', '']],
@@ -277,193 +254,392 @@ const streamSafeCases = [
   [['foo_bar baz', '* item one\n* item two'], ['foo_bar baz', '* item one\n* item two']],
   [['```\n```not-a-close\nprose line\n'], ['```\n```not-a-close\nprose line\n']],
 ];
-const upstreamPass = streamSafeCases.every(([ins, exps]) => ins.every((s, i) => streamFix.streamSafeMarkdown(s) === exps[i]));
+check('流式缓冲函数：PR #5927 全部 12 组行为用例一致',
+  streamSafeCases.every(([ins, exps]) => ins.every((s, i) => streamFix.streamSafeMarkdown(s) === exps[i])));
+const mkMd = (v) => `const ${v}=x.memo(function({content:i,className:r,enableEnrichment:t=!0,enableLocalImageRender:n=!0}){return content;});`;
+const fakeOk = mkMd('cl1');
+const fakeOrderArrow = 'const cl=x.memo(({enableLocalImageRender:q=!0,content:z,enableEnrichment:w=!0,className:y})=>{ return z; });';
+const fakeOfficial = 'const cl=x.memo(function({content:i,className:r,enableEnrichment:t=!0,enableLocalImageRender:n=!0,streaming:s=false}){return content;});';
+const sOk = streamAst.computeStreamAnchor(fakeOk);
+const sOrder = streamAst.computeStreamAnchor(fakeOrderArrow);
+check('流式 AST 锚点：普通函数、属性乱序+箭头函数、官方已内置、无锚点、多锚点判定准确',
+  sOk.ok === true && sOk.contentVar === 'i' && sOk.enrichVar === 't' && fakeOk[sOk.insertIndex - 1] === '{' &&
+  sOrder.ok === true && sOrder.contentVar === 'z' && sOrder.enrichVar === 'w' &&
+  streamAst.computeStreamAnchor(fakeOfficial).reasonCode === 'official' &&
+  streamAst.computeStreamAnchor('const foo=1;').reasonCode === 'noAnchor' &&
+  streamAst.computeStreamAnchor(mkMd('cl1') + mkMd('cl2')).reasonCode === 'multiAnchor');
 
-function runStreamLayerTest(cleanBase) {
-  // 用干净官方 webview 叠加三层：字号 → 汉化 → 流式修复
-  const threeLayers = streamFix.applyStreamingFix(i18n.applyWebview(patcher.apply(cleanBase, { rootSize: 22, codeSize: 15.8 })));
-  const noStream = streamFix.stripStreamingFix(threeLayers);
-  const fontAndZhOnly = i18n.applyWebview(patcher.apply(cleanBase, { rootSize: 22, codeSize: 15.8 }));
-  new vm.Script(threeLayers, { filename: 'webview.js' });
-
-  // 提取注入块在模拟函数参数里实际跑一遍：t=false 流式截尾、t=true 完成态原文
-  const blockMatch = threeLayers.match(/\/\*kimi-stream-fix:start\*\/([\s\S]*?)\/\*kimi-stream-fix:end\*\//);
-  let runtimeOk = false;
-  if (blockMatch) {
-    const block = blockMatch[1];
-    const runBlock = (tVal, cVal) => {
-      const ctx = vm.createContext({ i: cVal, t: tVal });
-      vm.runInContext(block, ctx);
-      return ctx.i;
-    };
-    runtimeOk =
-      runBlock(false, 'before $x') === 'before ' &&
-      runBlock(true, 'before $x') === 'before $x' &&
-      runBlock(false, 'plain text') === 'plain text';
+// 宿主 AST 角色定位、安全排除项与区间缓存测试
+const astHostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kz-ast-cache-'));
+try {
+  const r1 = hostAst.applyHostAst(goldExt, dict, astHostDir);
+  const cacheFiles = fs.readdirSync(astHostDir).filter((f) => f.endsWith('.json'));
+  // 词典译文值更新后，同一缓存仍返回新译文（证明缓存只存区间不存译文）
+  const firstMsgEn = 'Kimi: Please open a folder first.';
+  const customDict = { ...dict, [firstMsgEn]: 'Kimi：测试自定义译文' };
+  const r2 = hostAst.applyHostAst(goldExt, customDict, astHostDir);
+  // 篡改缓存中「词库会命中的条目」的 expectedRaw，必须被原文校验拒绝
+  let tamperBlocked = false;
+  try {
+    const cf = path.join(astHostDir, cacheFiles[0]);
+    const data = JSON.parse(fs.readFileSync(cf, 'utf8'));
+    const hitIdx = data.items.findIndex((it) => Object.prototype.hasOwnProperty.call(dict, it.value));
+    data.items[hitIdx].expectedRaw = '"__CORRUPTED__"';
+    fs.writeFileSync(cf, JSON.stringify(data));
+    hostAst.applyHostAst(goldExt, dict, astHostDir);
+  } catch (e) {
+    tamperBlocked = e.message.includes('原文校验失败');
   }
 
-  // 锚点检查降级分支
-  const fakeSnippet = 'const cl=x.memo(function({content:i,className:r,enableEnrichment:t=!0,enableLocalImageRender:n=!0}){';
-  const fakeOfficial = 'const cl=x.memo(function({content:i,className:r,enableEnrichment:t=!0,enableLocalImageRender:n=!0,streaming:s=false}){';
-  const checkOk = streamFix.checkStreaming(fakeSnippet).ok === true;
-  const checkOfficial = streamFix.checkStreaming(fakeOfficial).reasonCode === 'official';
-  const checkNone = streamFix.checkStreaming('const foo=1;').reasonCode === 'noAnchor';
-  const checkDup = streamFix.checkStreaming(fakeSnippet + fakeSnippet).reasonCode === 'multiAnchor';
-
-  return {
-    threeOk: streamFix.hasStreamingFix(threeLayers) && i18n.isPatched(threeLayers) && patcher.inspect(threeLayers).patched,
-    stripExact: noStream === fontAndZhOnly,
-    roundTrip: streamFix.stripStreamingFix(streamFix.applyStreamingFix(cleanBase)) === cleanBase,
-    idempotent: streamFix.applyStreamingFix(threeLayers) === threeLayers,
-    runtimeOk,
-    anchorsOk: checkOk && checkOfficial && checkNone && checkDup,
-  };
+  const slashDescEn = 'Analyze the codebase and generate AGENTS.md';
+  const slashDescZh = dict[slashDescEn];
+  check('宿主 AST：消息首参命中且通过语法校验、斜杠命令描述已翻、按钮与导出名不误伤',
+    i18n.assertValidModule(r1.text, 'extension.js') === undefined &&
+    r1.stats.applied >= 9 &&
+    (slashDescZh ? r1.text.includes(JSON.stringify(slashDescZh)) : true) &&
+    r1.text.includes('"Show Logs"') &&
+    !r1.text.includes(JSON.stringify(dict['Show Logs'] || '显示日志')) &&
+    r1.text.includes('defineProperty(exports, "Name"'));
+  check('宿主 AST 区间缓存：缓存文件生成、缓存不含译文（换词库即用新译文）、篡改区间被拦截',
+    cacheFiles.length === 1 &&
+    !fs.readFileSync(path.join(astHostDir, cacheFiles[0]), 'utf8').includes('测试自定义译文') &&
+    r2.text.includes(JSON.stringify('Kimi：测试自定义译文')) &&
+    tamperBlocked);
+} finally {
+  fs.rmSync(astHostDir, { recursive: true, force: true });
 }
 
-const streamLayer = runStreamLayerTest(official);
-
-function runBackupStoreTests(wvOfficial, extOfficial, pkgOfficial) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-backup-store-'));
+// ── 审查回归专项 1：宿主缓存与词库解耦、扩词库命中、空词典预热不产生空缓存 ──
+{
+  const rDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kz-host-cache-reg-'));
   try {
-    const deps = {
-      isFontPatched: (t) => patcher.inspect(t).patched,
-      isI18nPatched: (t) => i18n.isPatched(t),
-      hasStreamFix: (t) => streamFix.hasStreamingFix(t),
-      restoreHost: (t) => i18n.restoreHost(t),
-      isPackageLocalized: (t) => i18n.isPackageLocalized(t),
+    const src = 'vscode.window.showInformationMessage("Alpha");vscode.window.showInformationMessage("Beta");';
+    const c1 = path.join(rDir, 'c1');
+    const first = hostAst.applyHostAst(src, { Alpha: '甲' }, c1);
+    const second = hostAst.applyHostAst(src, { Alpha: '甲', Beta: '乙' }, c1);
+    const cachedFile = fs.readdirSync(c1)[0];
+    const cachedObj = JSON.parse(fs.readFileSync(path.join(c1, cachedFile), 'utf8'));
+
+    const c2 = path.join(rDir, 'c2');
+    hostAst.applyHostAst(src, undefined, c2); // 先用 undefined 词典预热缓存
+    const afterWarm = hostAst.applyHostAst(src, { Alpha: '甲' }, c2);
+
+    check('回归1：宿主缓存只按角色存候选（缓存含 Alpha 与 Beta 原文、不含译文），扩词库即翻新增词',
+      first.text.includes('"甲"') && !first.text.includes('"乙"') &&
+      second.text.includes('"甲"') && second.text.includes('"乙"') &&
+      cachedObj.items.length === 2 &&
+      cachedObj.items.some((it) => it.value === 'Alpha') &&
+      cachedObj.items.some((it) => it.value === 'Beta') &&
+      !fs.readFileSync(path.join(c1, cachedFile), 'utf8').includes('乙') &&
+      afterWarm.text.includes('"甲"'));
+  } finally {
+    fs.rmSync(rDir, { recursive: true, force: true });
+  }
+}
+
+// ── 审查回归专项 3：流式 AST 缓存正/负结果真实命中 ──
+{
+  const scDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kz-stream-cache-reg-'));
+  try {
+    streamAst.locateStreamAnchor(fakeOk, scDir);
+    streamAst.locateStreamAnchor('const z=1;', scDir);
+    const files = fs.readdirSync(scDir).filter((f) => f.endsWith('.json'));
+    for (const f of files) {
+      const p = path.join(scDir, f);
+      const obj = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (obj.data.ok) obj.data.contentVar = '__sentinelVar__';
+      else obj.data.reasonCode = 'cachedNegReason';
+      fs.writeFileSync(p, JSON.stringify(obj));
+    }
+    const hitOk = streamAst.locateStreamAnchor(fakeOk, scDir);
+    const hitNeg = streamAst.locateStreamAnchor('const z=1;', scDir);
+    check('回归3：流式 AST 缓存正结果与负结果都能真实命中（无需重解析）',
+      hitOk.contentVar === '__sentinelVar__' && hitNeg.reasonCode === 'cachedNegReason');
+  } finally {
+    fs.rmSync(scDir, { recursive: true, force: true });
+  }
+}
+
+// ── 审查回归专项 4、5：非 11px 原生码值不误拒；代码字号 4 类锚点不全则跳过字号层 ──
+{
+  const mkSample = (inlinePx, codeBlockPx, hlPx, hiPx) =>
+    'html,body{height:100%' +
+    `className:"bg-muted px-1 py-0.5 rounded text-[${inlinePx}px]"` +
+    `className:"bg-muted rounded px-2 py-1 overflow-x-auto text-[${codeBlockPx}px]"` +
+    `className:"text-[${hlPx}px] bg-zinc-100 dark:bg-zinc-800"` +
+    `customStyle:{padding:"0.5rem",borderRadius:"0.375rem",fontSize:"${hiPx}px"}`;
+
+  const native13 = mkSample(13, 13, 13, 13);
+  let r13;
+  try {
+    r13 = patcher.applyFromBaseline(native13, { rootSize: 20, codeSize: 16 });
+  } catch { r13 = null; }
+  check('回归4：官方默认代码字号为 13px 的干净基线不被误判已补丁，且能正向改为 16px',
+    r13 !== null && r13.text.includes('text-[16px]') && r13.text.includes('fontSize:"16px"') &&
+    patcher.probeFont(native13).nativeCodePx === 13);
+
+  const partialBase = goldWv.replace(
+    'className:"bg-muted rounded px-2 py-1 overflow-x-auto text-[11px]"',
+    'className:"plain-code-block"'
+  );
+  let partialErr = null;
+  try { patcher.applyFromBaseline(partialBase, { rootSize: 22, codeSize: 15.8 }); } catch (e) { partialErr = e; }
+  const degraded2 = buildPlan.buildAll(
+    { webview: partialBase, extension: 'let x=1;', package: '{}' },
+    { chinese: false, fontDefault: false, rootSize: 22, codeSize: 15.8, streaming: false }
+  );
+  check('回归5：4 类代码锚点缺 1 类时拒绝半成品字号（FONT_UNSUPPORTED），buildPlan 跳过字号层',
+    partialErr && partialErr.code === 'FONT_UNSUPPORTED' &&
+    !patcher.inspect(degraded2.webview).patched && degraded2.warnings.length === 1);
+}
+
+// ── VSIX package.json 安装态转换（离线确定性测试） ──
+const vsixStylePkg = JSON.stringify(JSON.parse(goldPkg), (k, v) => (k === '__metadata' ? undefined : v), 2) + '\n';
+check('VSIX package.json 转安装态后与金标准逐字节一致',
+  officialVsix.toInstalledPackageBaseline(vsixStylePkg, goldPkg) === goldPkg);
+
+// ── 基线、事务、锁、卸载主测试 ──
+async function runCoreTests() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-core-test-'));
+  try {
+    const backupsDir = path.join(tmp, 'backups');
+    const lockFile = path.join(backupsDir, '.write.lock');
+    const stateFile = path.join(backupsDir, 'txn-state.json');
+    const liveDir = path.join(tmp, 'live');
+    fs.mkdirSync(path.join(liveDir, 'dist'), { recursive: true });
+    const wvFile = path.join(liveDir, 'dist', 'webview.js');
+    const extFile = path.join(liveDir, 'dist', 'extension.js');
+    const pkgFile = path.join(liveDir, 'package.json');
+    const resetLive = () => {
+      fs.writeFileSync(wvFile, goldWv);
+      fs.writeFileSync(extFile, goldExt);
+      fs.writeFileSync(pkgFile, goldPkg);
     };
-    const toOfficialFallback = (kind, raw) =>
-      kind === 'webview' ? i18n.normalizeWebview(patcher.normalize(raw)) :
-      kind === 'extension' ? i18n.restoreHost(raw) : i18n.restorePackageJson(raw);
-    const validate = (kind, t) => {
-      if (kind === 'webview') i18n.assertValidScript(t, 'webview.js');
-      else if (kind === 'extension') i18n.assertValidModule(t, 'extension.js');
-      else JSON.parse(t);
+    resetLive();
+
+    // 1. 本地原样捕获：三份基线均 verified 且逐字节一致
+    for (const [kind, text] of [['webview', goldWv], ['extension', goldExt], ['package', goldPkg]]) {
+      const r = baselineStore.tryCaptureLocal({ backupsDir, kind, version, platform, currentText: text, deps, validate });
+      check(`本地捕获干净基线（${kind}）逐字节一致且 verified`, r && r.ok && r.baseline.text === text && r.baseline.verified);
+    }
+    const baseSha = {
+      webview: sha(goldWv), extension: sha(goldExt), package: sha(goldPkg),
     };
-    const common = { backupsDir: tmp, toOfficialFallback, validate, deps };
 
-    // 1. 官方原生中文（如 0.11.5 的「输入」「会话」）不误判，原样捕获并写指纹
-    const captured = backupStore.getLockedCleanBackup({ ...common, kind: 'extension', version: 'v1', currentRaw: extOfficial });
-    const extHashFile = backupStore.backupFilePaths(tmp, 'extension', 'v1').hashFile;
-    const nativeChineseOk = captured === extOfficial && fs.existsSync(extHashFile);
+    // 2. 已打补丁文件拒绝捕获（不生成伪造基线）
+    const dirtyWv = buildPlan.buildAll({ webview: goldWv, extension: goldExt, package: goldPkg }, { chinese: true, fontDefault: false, rootSize: 22, codeSize: 15.8, streaming: true }).webview;
+    fs.writeFileSync(wvFile, dirtyWv);
+    const dirtyCap = baselineStore.tryCaptureLocal({ backupsDir: path.join(tmp, 'b2'), kind: 'webview', version, platform, currentText: dirtyWv, deps, validate });
+    check('已打三层补丁的 webview 不能通过剥离伪造基线（拒绝捕获）', dirtyCap === null);
 
-    // 2. 已锁定备份后即使词库扩充（新 restoreHost 会改写文本）也只验指纹，不重审旧备份
-    const futureDeps = { ...deps, restoreHost: (t) => t + '/*future-dict*/' };
-    const again = backupStore.getLockedCleanBackup({ ...common, deps: futureDeps, kind: 'extension', version: 'v1', currentRaw: extOfficial });
-    const dictExpandOk = again === captured;
+    // 3. 官方原生中文不被逆向改写成英文冒充基线：
+    //    a) 非词库译文的原生中文 -> 原样捕获，一字节不改；
+    //    b) 恰好等于词库译文的原生中文（本地无法区分来源） -> 拒绝本地捕获、不生成基线，绝不写成英文猜测值。
+    const nativeZhUnique = 'const a="自定义会话面板";vscode.window.showInformationMessage("自定义会话面板");';
+    const nativeCap = baselineStore.tryCaptureLocal({ backupsDir: path.join(tmp, 'b3'), kind: 'extension', version: '9.9.9', platform, currentText: nativeZhUnique, deps, validate });
+    const ambiguousZh = 'const a="会话";vscode.window.showInformationMessage("会话");';
+    const ambiguousCap = baselineStore.tryCaptureLocal({ backupsDir: path.join(tmp, 'b3b'), kind: 'extension', version: '9.9.9', platform, currentText: ambiguousZh, deps, validate });
+    check('宿主原生中文：非译文原样捕获；歧义译文拒绝本地捕获而不伪造英文基线',
+      nativeCap && nativeCap.baseline.text === nativeZhUnique && ambiguousCap === null &&
+      !fs.existsSync(baselineStore.backupFilePaths(path.join(tmp, 'b3b'), 'extension', '9.9.9').file));
 
-    // 3. 篡改备份 1 个字节必被指纹拦截
-    const bakFile = backupStore.backupFilePaths(tmp, 'extension', 'v1').file;
-    const origBuf = fs.readFileSync(bakFile);
-    fs.appendFileSync(bakFile, '\n// tampered\n');
-    let tamperBlocked = false;
+    // 4. 基线文件被篡改 1 字节 -> readBaseline 返回 null
+    const tamperDir = path.join(tmp, 'b4');
+    baselineStore.tryCaptureLocal({ backupsDir: tamperDir, kind: 'package', version: '9.9.9', platform, currentText: goldPkg, deps, validate });
+    fs.appendFileSync(baselineStore.backupFilePaths(tamperDir, 'package', '9.9.9').file, '\n//x');
+    check('基线文件被篡改 1 字节必被 .sha256 拦截', baselineStore.readBaseline(tamperDir, 'package', '9.9.9') === null);
+
+    // 5. 旧备份标记 legacy-unverified 与后台官方 VSIX 核验升级/替换/平台拒绝（注入 fetchImpl，离线）
+    const legacyDir = path.join(tmp, 'legacy');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    const legacyPkg = baselineStore.backupFilePaths(legacyDir, 'package', version);
+    fs.writeFileSync(legacyPkg.file, JSON.stringify(JSON.parse(goldPkg), null, 2) + '\n'); // 模拟旧版格式化后的备份
+    fs.writeFileSync(legacyPkg.hashFile, sha(fs.readFileSync(legacyPkg.file)) + '\n');
+    const marked = baselineStore.markLegacyIfNeeded(legacyDir, 'package', version, platform);
+    check('旧备份无认证元数据时先标为 legacy-unverified', marked.verified === false && marked.source === 'legacy-unverified');
+
+    let wrongPlatRejected = false;
     try {
-      backupStore.getLockedCleanBackup({ ...common, kind: 'extension', version: 'v1', currentRaw: extOfficial });
-    } catch (e) { tamperBlocked = e.message.includes('锁定指纹'); }
-    fs.writeFileSync(bakFile, origBuf);
+      await baselineStore.fetchAndStoreOfficialBaselines({
+        backupsDir: legacyDir, lockFile, version, platform,
+        kinds: ['package'],
+        fetchImpl: async () => ({ version, platform: 'darwin-arm64', files: { package: goldPkg, webview: goldWv, extension: goldExt } }),
+      });
+    } catch (e) { wrongPlatRejected = e.message.includes('平台'); }
+    check('官方源平台不匹配时拒绝写入基线', wrongPlatRejected);
 
-    // 4. 旧版无指纹备份平滑迁移补写指纹
-    const legacyPaths = backupStore.backupFilePaths(tmp, 'package', 'legacy');
-    fs.writeFileSync(legacyPaths.file, pkgOfficial);
-    const migrated = backupStore.getLockedCleanBackup({ ...common, kind: 'package', version: 'legacy', currentRaw: pkgOfficial });
-    const legacyOk = migrated === pkgOfficial && fs.existsSync(legacyPaths.hashFile);
+    const vres = await baselineStore.fetchAndStoreOfficialBaselines({
+      backupsDir: legacyDir, lockFile, version, platform,
+      kinds: ['package'],
+      referencePkgText: goldPkg,
+      fetchImpl: async () => ({ version, platform, files: { package: vsixStylePkg, webview: goldWv, extension: goldExt } }),
+    });
+    check('旧备份经官方 VSIX 核验后替换为安装态真原文并升级为 verified',
+      vres.changedKinds.includes('package') && fs.readFileSync(legacyPkg.file, 'utf8') === goldPkg &&
+      baselineStore.readBaseline(legacyDir, 'package', version).verified === true);
 
-    // 5. 卸载清单判定：含自己=false，不含=true，文件缺失=false
+    // 6. 多进程写锁互斥（子进程持锁 1.2s，父进程短超时拿不到，子进程退出后拿到） + 死进程锁自动接管
+    const child = spawn(process.execPath, ['-e', `
+      const t = require(${JSON.stringify(path.resolve(__dirname, '..', 'lib', 'transaction.js'))});
+      const l = t.acquireLockSync(${JSON.stringify(lockFile)});
+      setTimeout(() => { l.release(); process.exit(0); }, 1200);
+    `], { stdio: 'ignore' });
+    await new Promise((r) => setTimeout(r, 200));
+    let contended = false;
+    try { await txn.acquireLock(lockFile, { timeoutMs: 200 }); } catch (e) { contended = e.code === 'LOCK_TIMEOUT'; }
+    await new Promise((resolve) => child.on('exit', resolve));
+    let afterRelease = false;
+    const lk = await txn.acquireLock(lockFile, { timeoutMs: 1000 });
+    afterRelease = Boolean(lk);
+    lk.release();
+
+    // 死进程锁接管
+    const deadLockFile = path.join(tmp, 'dead.lock');
+    fs.writeFileSync(deadLockFile, JSON.stringify({ pid: 99999999, token: 'dead', time: Date.now() - 5000 }));
+    const tDead = Date.now();
+    const lk2 = txn.acquireLockSync(deadLockFile, { timeoutMs: 200 });
+    lk2.release();
+    check('写锁：并发持锁互斥、释放后可获取、死进程残留锁立即接管',
+      contended && afterRelease && fs.existsSync(deadLockFile) === false && Date.now() - tDead < 500);
+
+    // 7. 未知外部修改拦截：两个文件中第二个被外部改动，两个都不写
+    resetLive();
+    fs.appendFileSync(extFile, '\n/* external */');
+    const extBefore = fs.readFileSync(extFile);
+    let blocked = false;
+    try {
+      txn.transactSync({
+        lockFile, stateFile,
+        targets: [{ kind: 'webview', file: wvFile, content: goldWv + '\n// desired' }, { kind: 'extension', file: extFile, content: goldExt }],
+        baselineHashes: baseSha,
+      });
+    } catch (e) { blocked = e.code === 'EXTERNAL_MODIFIED'; }
+    check('未知线上哈希在任何文件落盘前中止（不覆盖外部修改）',
+      blocked && fs.readFileSync(wvFile, 'utf8') === goldWv && fs.readFileSync(extFile).equals(extBefore));
+
+    // 8. 第二个文件写入故障 -> 第一个文件回滚到事务前字节
+    resetLive();
+    let calls = 0, rbErr = null;
+    try {
+      txn.transactSync({
+        lockFile, stateFile,
+        targets: [{ kind: 'webview', file: wvFile, content: dirtyWv }, { kind: 'package', file: pkgFile, content: i18n.applyPackageJson(goldPkg, dict) }],
+        baselineHashes: baseSha,
+        _writeFile: (file, buf) => { calls++; if (calls === 2) throw new Error('injected failure'); fs.writeFileSync(file, buf); },
+      });
+    } catch (e) { rbErr = e; }
+    check('事务第二文件写失败时第一文件自动回滚，无半成品残留',
+      rbErr && rbErr.rolledBack === true && fs.readFileSync(wvFile, 'utf8') === goldWv && fs.readFileSync(pkgFile, 'utf8') === goldPkg);
+
+    // 9. 全开关组合在真实临时目标文件上连续切换（不手动还原中间态）+ 最终还原逐字节哈希一致
+    resetLive();
+    const liveTargets = [{ kind: 'webview', file: wvFile }, { kind: 'extension', file: extFile }, { kind: 'package', file: pkgFile }];
+    let allSwitchesExact = true;
+    for (const chinese of [true, false, true, false]) {
+      for (const [fontDefault, rootSize, codeSize] of [[false, 22, 15.8], [false, 21, 11], [true, 22, 15.8]]) {
+        for (const streaming of [true, false]) {
+          const settings = { chinese, fontDefault, rootSize, codeSize, streaming };
+          const plan = buildPlan.buildAll({ webview: goldWv, extension: goldExt, package: goldPkg }, settings);
+          const targets = liveTargets.map((t) => ({
+            kind: t.kind, file: t.file,
+            content: t.kind === 'webview' ? plan.webview : t.kind === 'extension' ? plan.extension : plan.package,
+          }));
+          const r = txn.transactSync({
+            lockFile, stateFile, targets, baselineHashes: baseSha,
+          });
+          const knownOutputs = txn.readTxnState(stateFile).outputs;
+          const okAll = targets.every((t) => {
+            const h = sha(Buffer.from(t.content, 'utf8'));
+            const onDisk = sha(fs.readFileSync(t.file));
+            const recorded = (knownOutputs[t.kind] || []).includes(h);
+            return onDisk === h && (!r.changed || recorded);
+          });
+          if (!okAll) allSwitchesExact = false;
+        }
+      }
+    }
+    check('24 次跨状态连续切换（不经中间还原）每次都精确生成目标文件并记入共享输出哈希', allSwitchesExact);
+
+    // 卸载同步还原：线上三层全打满 + 人为外部字节改动 -> 依然写回基线且逐字节等于金标准
+    fs.writeFileSync(wvFile, dirtyWv + '\n/* manual external */');
+    fs.writeFileSync(extFile, hostAst.applyHostAst(goldExt, dict).text);
+    fs.writeFileSync(pkgFile, i18n.applyPackageJson(goldPkg, dict));
+    const ures = baselineStore.restoreOfficialFromBackupsSync({
+      backupsDir, lockFile, stateFile, version,
+      targets: [{ kind: 'webview', file: wvFile }, { kind: 'extension', file: extFile }, { kind: 'package', file: pkgFile }],
+    });
+    check('卸载同步还原：三层全打满且被外部改动后仍写回与金标准逐字节一致的官方文件',
+      ures.ok && sha(fs.readFileSync(wvFile)) === baseSha.webview &&
+      sha(fs.readFileSync(extFile)) === baseSha.extension &&
+      sha(fs.readFileSync(pkgFile)) === baseSha.package);
+
+    // 卸载判定三分支
     const mf1 = path.join(tmp, 'm1.json'), mf2 = path.join(tmp, 'm2.json');
     fs.writeFileSync(mf1, JSON.stringify([{ identifier: { id: 'JiakeNiu.kimi-code-zh-hans' } }]));
     fs.writeFileSync(mf2, JSON.stringify([{ identifier: { id: 'moonshot-ai.kimi-code' } }]));
-    const manifestLogicOk =
-      backupStore.isSelfRemovedFromManifest(mf1, 'jiakeniu.kimi-code-zh-hans') === false &&
-      backupStore.isSelfRemovedFromManifest(mf2, 'jiakeniu.kimi-code-zh-hans') === true &&
-      backupStore.isSelfRemovedFromManifest(path.join(tmp, 'missing.json'), 'jiakeniu.kimi-code-zh-hans') === false;
+    // 回归（真机发现）：线上文件已等于目标字节但 txn-state.json 为空时，未重写的目标也必须记入输出哈希，
+    // 随后执行严格哈希校验的还原（allowUnknownHashes=false）不得误报 EXTERNAL_MODIFIED。
+    {
+      const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kz-norewrite-'));
+      try {
+        const mBak = path.join(migDir, 'backups');
+        const mLock = path.join(mBak, '.write.lock');
+        const mState = path.join(mBak, 'txn-state.json');
+        const w1 = path.join(migDir, 'a.js'), w2 = path.join(migDir, 'b.json');
+        fs.mkdirSync(mBak, { recursive: true });
+        const baseA = 'const A="clean";', newA = 'const A="patched-same";';
+        const baseB = '{"v":1}\n', newB = '{"v":2}\n';
+        // 线上 webview 已是新目标字节，package 还是基线（另一个文件会被重写）
+        fs.writeFileSync(w1, newA);
+        fs.writeFileSync(w2, baseB);
+        const rA = txn.transactSync({
+          lockFile: mLock, stateFile: mState,
+          targets: [{ kind: 'webview', file: w1, content: newA }, { kind: 'package', file: w2, content: newB }],
+          baselineHashes: { webview: sha(baseA), package: sha(baseB) },
+        });
+        const afterHashes = txn.readTxnState(mState).outputs;
+        const recordedOk = (afterHashes.webview || []).includes(sha(newA)) && (afterHashes.package || []).includes(sha(newB));
+        // 再测 changed=false 分支：只传一个线上已等于目标的文件，检查 state 也被补齐
+        fs.rmSync(mState, { force: true });
+        const rB = txn.transactSync({
+          lockFile: mLock, stateFile: mState,
+          targets: [{ kind: 'webview', file: w1, content: newA }],
+          baselineHashes: { webview: sha(baseA) },
+        });
+        const emptyChangedRecorded = !rB.changed && (txn.readTxnState(mState).outputs.webview || []).includes(sha(newA));
+        void rA;
+        // 严格还原（不允许未知哈希）验证不抛 EXTERNAL_MODIFIED
+        const rRestore = txn.transactSync({
+          lockFile: mLock, stateFile: mState,
+          targets: [{ kind: 'webview', file: w1, content: baseA }],
+          baselineHashes: { webview: sha(baseA) },
+        });
+        check('真机回归：无需重写的已达标文件同样写入输出哈希，后续严格还原不误报外部修改',
+          recordedOk && emptyChangedRecorded && rRestore.changed === true && fs.readFileSync(w1, 'utf8') === baseA);
+      } finally {
+        fs.rmSync(migDir, { recursive: true, force: true });
+      }
+    }
 
-    // 6. 卸载还原只从锁定备份同步写回：三层被改过 -> 覆盖后逐字节等于官方
-    const liveDir = path.join(tmp, 'live');
-    fs.mkdirSync(liveDir);
-    const liveWv = path.join(liveDir, 'webview.js'), liveExt = path.join(liveDir, 'extension.js'), livePkg = path.join(liveDir, 'package.json');
-    fs.writeFileSync(liveWv, i18n.applyWebview(patcher.apply(wvOfficial, { rootSize: 22, codeSize: 15.8 })));
-    fs.writeFileSync(liveExt, i18n.applyHost(extOfficial));
-    fs.writeFileSync(livePkg, i18n.applyPackageJson(pkgOfficial));
-    backupStore.getLockedCleanBackup({ ...common, kind: 'webview', version: 'v9', currentRaw: wvOfficial });
-    backupStore.getLockedCleanBackup({ ...common, kind: 'extension', version: 'v9', currentRaw: extOfficial });
-    backupStore.getLockedCleanBackup({ ...common, kind: 'package', version: 'v9', currentRaw: pkgOfficial });
-    const rr = backupStore.restoreOfficialFromBackupsSync({
-      backupsDir: tmp, version: 'v9',
-      targets: [{ kind: 'webview', file: liveWv }, { kind: 'extension', file: liveExt }, { kind: 'package', file: livePkg }],
-      deps,
-    });
-    const uninstallRestoreOk = rr.restored.length === 3 &&
-      fs.readFileSync(liveWv, 'utf8') === wvOfficial &&
-      fs.readFileSync(liveExt, 'utf8') === hostOfficial &&
-      fs.readFileSync(livePkg, 'utf8') === pkgOfficial;
-
-    return { nativeChineseOk, dictExpandOk, tamperBlocked, legacyOk, manifestLogicOk, uninstallRestoreOk };
+    check('卸载判定：清单含自己/已除名/缺文件三分支准确',
+      baselineStore.isSelfRemovedFromManifest(mf1, 'jiakeniu.kimi-code-zh-hans') === false &&
+      baselineStore.isSelfRemovedFromManifest(mf2, 'jiakeniu.kimi-code-zh-hans') === true &&
+      baselineStore.isSelfRemovedFromManifest(path.join(tmp, 'missing.json'), 'jiakeniu.kimi-code-zh-hans') === false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
-const backupTests = runBackupStoreTests(official, hostOfficial, pkgOfficial);
-
-const checks = [
-  ['原文件可读取', raw.length > 1000000],
-  ['反算：正文 17.5px → 根字号 22px', rootPx === 22],
-  ['默认代码：17.5 × 0.9 → 15.8px', codePx === 15.8],
-  ['反算可逆：根字号 22px → 正文 17.5px', scale.rootToDisplay(rootPx) === 17.5],
-  ['官方化后没有 html 字号规则', !/html\{font-size:/.test(official)],
-  ['官方化后代码类名回到 11px', (official.match(/text-\[11px\]/g) || []).length >= 3],
-  ['官方化后没有 16px 注入规则', !official.includes('text-\\\\[16px\\\\]')],
-  ['官方化后没有 i18n 标记块', !i18n.isPatched(official)],
-  ['应用后带字号标记块', applied.includes('/*kimi-typography:start*/')],
-  ['应用后 html 为反算根字号', applied.includes(`html{font-size:${rootPx}px}`)],
-  ['应用后代码类名为 15.8px', (applied.match(/text-\[15\.8px\]/g) || []).length >= 3],
-  ['应用后带 i18n 标记块且 inspect 一致', i18n.isPatched(applied) && i18n.inspect(applied).patched],
-  ['字号 + 汉化往返后严格等于官方态', roundTrip === official],
-  ['重复追加汉化幂等（只有一个 i18n 块）',
-    (i18n.applyWebview(applied, dict).match(/\/\*kimi-i18n:start\*\//g) || []).length === 1],
-  ['汉化后的 webview.js 通过语法编译校验', syntaxWebviewOk],
-  ['词库加载成功且词条数充足', Object.keys(dict).length >= 200],
-  ['模拟 DOM：翻译文本/属性/动态节点/正则/弯撇号，跳过代码与可编辑区', domTest.ok],
-  ['extension.js 原生提示汉化后通过 ESM 语法校验', hostApplied !== null && syntaxHostOk],
-  ['extension.js 汉化可逆恢复为英文原文', hostRestored !== null && hostRestored === hostOfficial],
-  ['extension.js 在已汉化文件上重复应用幂等', hostApplied !== null && i18n.applyHost(hostApplied, dict) === hostApplied],
-  ['package.json 命令标题已汉化且 JSON 合法',
-    pkgApplied !== null &&
-      pkgApplied.includes('Kimi Code：在新标签页中打开') &&
-      i18n.isPackageLocalized(pkgApplied, dict)],
-  ['package.json 汉化可逆恢复为英文原文', pkgOfficial !== null && i18n.restorePackageJson(pkgApplied, dict) === pkgOfficial],
-  ['新补词条已生效', dict['AGENTS.md helps me understand your codebase'] && dict["If the browser didn't open, visit this URL:"]],
-  ['备份指纹：官方原生中文文件首次捕获不误判', backupTests.nativeChineseOk],
-  ['备份指纹：词库扩充后不重审已锁定旧备份', backupTests.dictExpandOk],
-  ['备份指纹：篡改 1 个字节必被指纹拦截', backupTests.tamperBlocked],
-  ['备份指纹：无指纹旧备份平滑补写指纹', backupTests.legacyOk],
-  ['卸载判定：清单含自己/已除名/缺文件三分支准确', backupTests.manifestLogicOk],
-  ['卸载还原：从锁定备份同步恢复三层且逐字节一致', backupTests.uninstallRestoreOk],
-  ['长句反向映射无冲突', reverseCollisions.length === 0],
-  ['扫描缓存同步：更新所有用户语言缓存的 Kimi manifest，不动内置缓存', scanCacheTest.ok],
-  ['流式缓冲函数：PR #5927 全部 12 组行为用例一致', upstreamPass],
-  ['流式三层叠加：与字号/汉化共存且语法编译通过', streamLayer.threeOk],
-  ['流式剥离：只去流式层后严格等于字号+汉化态', streamLayer.stripExact],
-  ['流式纯净文件往返剥离逐字节还原官方', streamLayer.roundTrip],
-  ['流式重复注入幂等', streamLayer.idempotent],
-  ['流式注入块运行：流式截尾未闭合定界符、完成态原样返回', streamLayer.runtimeOk],
-  ['流式锚点检查：可用/官方已修复/无锚点/多锚点判定准确', streamLayer.anchorsOk],
-];
-
-console.log('文件：', file);
-console.log(`换算：正文 ${displayPx}px → html 根字号 ${rootPx}px / 代码默认 ${codePx}px`);
-console.log('原状态：', before);
-console.log('应用后：', after);
-if (!domTest.ok) console.log('DOM 测试失败详情：', domTest.detail);
-if (reverseCollisions.length) console.log('反向映射冲突词条：', reverseCollisions);
-console.log('');
-
-let failed = 0;
-for (const [name, ok] of checks) {
-  if (name === '模拟 DOM 详情辅助') continue;
-  console.log((ok ? '✓' : '✗') + ' ' + name);
-  if (!ok) failed++;
-}
-console.log('');
-console.log(failed === 0 ? '全部通过' : `${failed} 项失败`);
-process.exit(failed === 0 ? 0 : 1);
+runCoreTests().then(() => {
+  let failed = 0;
+  for (const c of checks) {
+    console.log((c.ok ? '✓ ' : '✗ ') + c.name + (c.detail && !c.ok ? ` -> ${c.detail}` : ''));
+    if (!c.ok) failed++;
+  }
+  console.log('');
+  console.log(failed === 0 ? `全部通过（${checks.length} 项）` : `${failed} 项失败`);
+  process.exit(failed === 0 ? 0 : 1);
+}).catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

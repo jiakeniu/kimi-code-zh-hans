@@ -2,7 +2,7 @@
   "name": "kimi-code-zh-hans",
   "displayName": "Kimi Code 汉化与字号",
   "description": "为 Kimi Code 提供简体中文界面汉化与正文字号、代码字号设置，支持一键还原官方界面",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "publisher": "JiakeNiu",
   "license": "MIT",
   "repository": {
@@ -47,6 +47,15 @@
     "onStartupFinished"
   ],
   "contributes": {
+    "icons": {
+      "kimi-code-zh": {
+        "description": "Kimi Code 汉化与字号",
+        "default": {
+          "fontPath": "media/kimi-code-zh-v4.ttf",
+          "fontCharacter": "\\E001"
+        }
+      }
+    },
     "commands": [
       {
         "command": "kimiTypography.toggleChineseUI",
@@ -120,7 +129,7 @@
     }
   },
   "scripts": {
-    "selftest": "node scripts/selftest.js",
+    "selftest": "node scripts/selftest.js && node scripts/integration-test.js",
     "package": "npx @vscode/vsce package --no-dependencies"
   }
 }
